@@ -486,21 +486,7 @@ struct PlaybackSettingsView: View {
             }
 
             Section {
-                Picker("左侧上下滑动", selection: $model.playerGestures.leftVertical) {
-                    ForEach(LandscapeVerticalGesture.allCases) { option in
-                        Text(option.label).tag(option)
-                    }
-                }
-                .accessibilityIdentifier("settings.gesture.left")
-
-                Picker("右侧上下滑动", selection: $model.playerGestures.rightVertical) {
-                    ForEach(LandscapeVerticalGesture.allCases) { option in
-                        Text(option.label).tag(option)
-                    }
-                }
-                .accessibilityIdentifier("settings.gesture.right")
-
-                Picker("横向左右滑动", selection: $model.playerGestures.horizontal) {
+                Picker("左右滑动", selection: $model.landscapeHorizontalGesture) {
                     ForEach(LandscapeHorizontalGesture.allCases) { option in
                         Text(option.label).tag(option)
                     }
@@ -508,8 +494,6 @@ struct PlaybackSettingsView: View {
                 .accessibilityIdentifier("settings.gesture.horizontal")
             } header: {
                 Text("横屏手势设置")
-            } footer: {
-                Text("左右两侧可分别设置。选择「切换剧集」后，在该侧上滑播放下一集，下滑播放上一集。竖屏始终支持上下滑切集。长按可临时加速，长按后左右拖动可调节进度。")
             }
         }
         .scrollContentBackground(.hidden)

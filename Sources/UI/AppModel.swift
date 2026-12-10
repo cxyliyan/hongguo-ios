@@ -97,8 +97,9 @@ final class AppModel: ObservableObject {
     }
     /// 弹幕参数快照；每一项落盘一次，键名与 Android 端保持同一语义（coverage 用千分数）。
     @Published var danmaku: DanmakuSettings { didSet { danmaku.store(in: .standard) } }
-    /// 横屏播放手势偏好；竖屏保持原有上下滑切集与长按后拖动调进度。
-    @Published var playerGestures: PlayerGestureSettings { didSet { playerGestures.store(in: .standard) } }
+    @Published var landscapeHorizontalGesture: LandscapeHorizontalGesture {
+        didSet { UserDefaults.standard.set(landscapeHorizontalGesture.rawValue, forKey: LandscapeHorizontalGesture.preferenceKey) }
+    }
     @Published private(set) var searchHistory: [String] {
         didSet { UserDefaults.standard.set(searchHistory, forKey: "search_history") }
     }
@@ -157,7 +158,7 @@ final class AppModel: ObservableObject {
         speed = PlaybackSpeed.normalize(saved)
         playbackQuality = PlaybackQuality.normalize(defaults.string(forKey: "playbackQuality"))
         danmaku = DanmakuSettings.load(from: defaults)
-        playerGestures = PlayerGestureSettings.load(from: defaults)
+        landscapeHorizontalGesture = LandscapeHorizontalGesture.load(from: defaults)
         searchHistory = (defaults.stringArray(forKey: "search_history") ?? [])
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }

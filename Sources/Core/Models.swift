@@ -135,29 +135,6 @@ enum PlaybackQuality {
     }
 }
 
-/// Configurable action for left or right vertical swipe during landscape full-screen playback.
-enum LandscapeVerticalGesture: String, CaseIterable, Identifiable, Codable, Sendable {
-    case brightness
-    case volume
-    case switchEpisode
-    case none
-
-    var id: String { rawValue }
-
-    var label: String {
-        switch self {
-        case .brightness: return "调节亮度"
-        case .volume: return "调节音量"
-        case .switchEpisode: return "切换剧集"
-        case .none: return "关闭"
-        }
-    }
-
-    static func fromStored(_ raw: String?, default fallback: LandscapeVerticalGesture) -> LandscapeVerticalGesture {
-        raw.flatMap(LandscapeVerticalGesture.init(rawValue:)) ?? fallback
-    }
-}
-
 /// Configurable action for direct horizontal swipe (without holding first) during landscape full-screen playback.
 enum LandscapeHorizontalGesture: String, CaseIterable, Identifiable, Codable, Sendable {
     case seek
@@ -172,106 +149,32 @@ enum LandscapeHorizontalGesture: String, CaseIterable, Identifiable, Codable, Se
         }
     }
 
-    static func fromStored(_ raw: String?, default fallback: LandscapeHorizontalGesture) -> LandscapeHorizontalGesture {
-        raw.flatMap(LandscapeHorizontalGesture.init(rawValue:)) ?? fallback
+    static let preferenceKey = "playerGestureHorizontal"
+
+    static func load(from defaults: UserDefaults) -> Self {
+        defaults.string(forKey: preferenceKey).flatMap(Self.init(rawValue:)) ?? .seek
     }
 }
 
-/// Persisted landscape full-screen gesture assignments; portrait keeps vertical episode paging untouched.
-struct PlayerGestureSettings: Equatable, Sendable {
-    var leftVertical: LandscapeVerticalGesture = .brightness
-    var rightVertical: LandscapeVerticalGesture = .volume
-    var horizontal: LandscapeHorizontalGesture = .seek
-
-    static let leftVerticalKey = "playerGestureLeftVertical"
-    static let rightVerticalKey = "playerGestureRightVertical"
-    static let horizontalKey = "playerGestureHorizontal"
-
-    var hasAnyEnabled: Bool {
-        leftVertical != .none || rightVertical != .none || horizontal != .none
-    }
-
-    static func load(from defaults: UserDefaults) -> PlayerGestureSettings {
-        PlayerGestureSettings(
-            leftVertical: LandscapeVerticalGesture.fromStored(defaults.string(forKey: leftVerticalKey), default: .brightness),
-            rightVertical: LandscapeVerticalGesture.fromStored(defaults.string(forKey: rightVerticalKey), default: .volume),
-            horizontal: LandscapeHorizontalGesture.fromStored(defaults.string(forKey: horizontalKey), default: .seek)
-        )
-    }
-
-    func store(in defaults: UserDefaults) {
-        defaults.set(leftVertical.rawValue, forKey: Self.leftVerticalKey)
-        defaults.set(rightVertical.rawValue, forKey: Self.rightVerticalKey)
-        defaults.set(horizontal.rawValue, forKey: Self.horizontalKey)
-    }
-}
-
-/// Active landscape drag gesture kind once direction is locked.
-enum LandscapeGestureKind: Equatable, Sendable {
-    case brightness
-    case volume
+enum PlayerPanAction {
     case switchEpisode
-    case horizontalSeek
+    case seek
 }
 
-/// Pure gesture arbitration and scaling math shared between UIKit gesture handling and offline tests.
 enum PlayerGestureRules {
+    static func panAction(dx: Double, dy: Double, canSeekHorizontally: Bool) -> PlayerPanAction? {
+        guard dx != 0 || dy != 0 else { return nil }
+        if abs(dy) >= abs(dx) { return .switchEpisode }
+        return canSeekHorizontally ? .seek : nil
+    }
+
     static func episodeDirection(translation: Double, velocity: Double, height: Double) -> Int {
-        guard height > 0 else { return 0 }
-        let projected = translation + velocity * 0.18
-        if projected <= -height * 0.3 { return 1 }
-        if projected >= height * 0.3 { return -1 }
-        return 0
-    }
-
-    static func mayStartLandscapeDrag(
-        downX: Double,
-        downY: Double,
-        width: Double,
-        height: Double,
-        leftEdge: Double,
-        rightEdge: Double,
-        topEdge: Double,
-        bottomEdge: Double
-    ) -> Bool {
-        width > 0 && height > 0 &&
-            downX >= leftEdge && downX <= width - rightEdge &&
-            downY >= topEdge && downY <= height - bottomEdge
-    }
-
-    static func resolveLandscapeGestureKind(
-        downX: Double,
-        width: Double,
-        dx: Double,
-        dy: Double,
-        settings: PlayerGestureSettings
-    ) -> LandscapeGestureKind? {
-        guard width > 0 else { return nil }
-        if abs(dy) >= abs(dx) {
-            let action = downX < width * 0.5 ? settings.leftVertical : settings.rightVertical
-            switch action {
-            case .brightness: return .brightness
-            case .volume: return .volume
-            case .switchEpisode: return .switchEpisode
-            case .none: return nil
-            }
-        } else {
-            switch settings.horizontal {
-            case .seek: return .horizontalSeek
-            case .none: return nil
-            }
-        }
-    }
-
-    static func adjustedVerticalLevel(
-        startLevel: Double,
-        totalDy: Double,
-        containerHeight: Double,
-        maxSpan: Double = 360
-    ) -> Double {
-        let span = max(1, min(containerHeight * 0.65, maxSpan))
-        let clampedStart = min(max(startLevel, 0), 1)
-        return min(max(clampedStart - totalDy / span, 0), 1)
+        guard height > 0, abs(translation) >= 16 else { return 0 }
+        let distance = min(84, max(48, height * 0.16))
+        let flick = abs(velocity) >= 450
+        if flick && (translation > 0) != (velocity > 0) { return 0 }
+        guard abs(translation) >= distance || flick else { return 0 }
+        return translation < 0 ? 1 : -1
     }
 
     static func batteryPercent(from level: Float) -> Int? {

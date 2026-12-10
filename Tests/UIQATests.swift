@@ -2,6 +2,10 @@ import XCTest
 
 @MainActor
 final class HongguoQATests: XCTestCase {
+    private func picture(_ app: XCUIApplication, playing: Bool) -> XCUIElement {
+        app.buttons.matching(NSPredicate(format: "label == %@ AND value == %@", "视频画面", playing ? "播放中" : "已暂停")).firstMatch
+    }
+
     /// Explicit anonymous real playback; run only on a task simulator.
     func testV5PlaybackAndEpisodeSwitching() throws {
         continueAfterFailure = false
@@ -20,17 +24,33 @@ final class HongguoQATests: XCTestCase {
         XCTAssertTrue(result.waitForExistence(timeout: 40)); result.tap()
         let play = app.buttons["播放第 1 集"].firstMatch
         XCTAssertTrue(play.waitForExistence(timeout: 30)); play.tap()
-        XCTAssertTrue(app.buttons["暂停"].waitForExistence(timeout: 60))
+        XCTAssertTrue(picture(app, playing: true).waitForExistence(timeout: 60))
         capture("v5-first-episode")
-        app.buttons["暂停"].tap()
-        XCTAssertTrue(app.buttons["播放"].waitForExistence(timeout: 5))
-        app.buttons["播放"].tap()
-        XCTAssertTrue(app.buttons["暂停"].waitForExistence(timeout: 10))
-        app.buttons["下一集"].tap()
-        let second = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "第 2 集 / 共")).firstMatch
+        picture(app, playing: true).tap()
+        XCTAssertTrue(picture(app, playing: false).waitForExistence(timeout: 5))
+        picture(app, playing: false).tap()
+        XCTAssertTrue(picture(app, playing: true).waitForExistence(timeout: 10))
+        app.buttons["视频画面"].swipeUp()
+        let second = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "第 2 集")).firstMatch
         XCTAssertTrue(second.waitForExistence(timeout: 10))
-        XCTAssertTrue(app.buttons["暂停"].waitForExistence(timeout: 60))
+        XCTAssertTrue(picture(app, playing: true).waitForExistence(timeout: 60))
         capture("v5-second-episode")
+        XCUIDevice.shared.orientation = .landscapeLeft
+        defer { XCUIDevice.shared.orientation = .portrait }
+        XCTAssertTrue(app.buttons["player.brightness"].waitForExistence(timeout: 8))
+        let video = app.buttons["视频画面"]
+        func swipe(at x: CGFloat, from y: CGFloat, to target: CGFloat) {
+            video.coordinate(withNormalizedOffset: CGVector(dx: x, dy: y))
+                .press(forDuration: 0.05, thenDragTo: video.coordinate(withNormalizedOffset: CGVector(dx: x, dy: target)))
+        }
+        func hasLandscapeEpisode(_ number: Int) -> Bool {
+            app.buttons.matching(NSPredicate(format: "identifier == %@ AND label ENDSWITH %@", "player.dramaTitle", "，第 \(number) 集")).firstMatch.waitForExistence(timeout: 5)
+        }
+        swipe(at: 0.25, from: 0.34, to: 0.67)
+        XCTAssertTrue(hasLandscapeEpisode(1))
+        swipe(at: 0.72, from: 0.67, to: 0.34)
+        XCTAssertTrue(hasLandscapeEpisode(2))
+        XCUIDevice.shared.orientation = .portrait
         app.buttons["关闭播放器"].tap()
     }
 
@@ -118,7 +138,7 @@ final class HongguoQATests: XCTestCase {
         if app.buttons["detail.favorite"].exists { app.buttons["detail.favorite"].tap() }
         play.tap()
         XCTAssertTrue(app.buttons["关闭播放器"].waitForExistence(timeout: 10))
-        XCTAssertTrue(app.buttons["暂停"].waitForExistence(timeout: 90))
+        XCTAssertTrue(picture(app, playing: true).waitForExistence(timeout: 90))
         capture("10-player-live")
         app.buttons["player.speed"].tap()
         XCTAssertTrue(app.navigationBars["播放倍速"].waitForExistence(timeout: 5))
@@ -128,22 +148,22 @@ final class HongguoQATests: XCTestCase {
         XCTAssertEqual(app.buttons["player.speed"].value as? String, "1.5×")
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.25, dy: 0.45)).press(forDuration: 0.7)
         XCTAssertEqual(app.buttons["player.speed"].value as? String, "1.5×")
-        app.buttons["下一集"].tap()
-        let second = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "第 2 集 / 共")).firstMatch
+        app.buttons["视频画面"].swipeUp()
+        let second = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "第 2 集")).firstMatch
         XCTAssertTrue(second.waitForExistence(timeout: 10))
-        XCTAssertTrue(app.buttons["暂停"].waitForExistence(timeout: 90))
+        XCTAssertTrue(picture(app, playing: true).waitForExistence(timeout: 90))
         capture("12-player-next")
         app.buttons["视频画面"].swipeDown()
-        let first = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "第 1 集 / 共")).firstMatch
+        let first = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "第 1 集")).firstMatch
         XCTAssertTrue(first.waitForExistence(timeout: 10))
-        XCTAssertTrue(app.buttons["暂停"].waitForExistence(timeout: 90))
+        XCTAssertTrue(picture(app, playing: true).waitForExistence(timeout: 90))
         capture("12a-drag-previous")
         app.buttons["player.episodes"].tap()
         XCTAssertTrue(app.buttons["3"].waitForExistence(timeout: 5))
         capture("12b-episode-picker"); app.buttons["3"].tap()
-        let third = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "第 3 集 / 共")).firstMatch
+        let third = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "第 3 集")).firstMatch
         XCTAssertTrue(third.waitForExistence(timeout: 10))
-        XCTAssertTrue(app.buttons["暂停"].waitForExistence(timeout: 90))
+        XCTAssertTrue(picture(app, playing: true).waitForExistence(timeout: 90))
         capture("12c-third-episode")
         app.buttons["关闭播放器"].tap()
         app.tabBars.buttons["片单"].tap()
@@ -168,39 +188,54 @@ final class HongguoQATests: XCTestCase {
         app.launch()
         app.tabBars.buttons["片单"].tap()
         app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "有间客栈")).firstMatch.tap()
-        XCTAssertTrue(app.buttons["暂停"].waitForExistence(timeout: 90))
+        XCTAssertTrue(picture(app, playing: true).waitForExistence(timeout: 90))
         let video = app.buttons["视频画面"]
         func point(_ x: CGFloat) -> XCUICoordinate { video.coordinate(withNormalizedOffset: CGVector(dx: x, dy: 0.5)) }
-        let progress = app.sliders["播放进度"]
+        let progress = app.descendants(matching: .any).matching(identifier: "播放进度").firstMatch
         func percent() -> Double { Double((progress.value as? String ?? "0").filter { $0.isNumber || $0 == "." }) ?? 0 }
-        point(0.5).doubleTap()
-        XCTAssertTrue(app.buttons["播放"].waitForExistence(timeout: 3), "double tap in the middle pauses")
-        // No side skips: a double tap on either side also just plays or pauses.
+        point(0.5).tap()
+        XCTAssertTrue(picture(app, playing: false).waitForExistence(timeout: 3), "portrait tap pauses")
         let start = percent()
-        point(0.88).doubleTap()
-        XCTAssertTrue(app.buttons["暂停"].waitForExistence(timeout: 5), "double tap on the right resumes")
-        point(0.12).doubleTap()
-        XCTAssertTrue(app.buttons["播放"].waitForExistence(timeout: 5), "double tap on the left pauses")
-        XCTAssertLessThan(abs(percent() - start), 3, "side double taps do not jump")
+        point(0.80).tap()
+        XCTAssertTrue(picture(app, playing: true).waitForExistence(timeout: 5), "portrait tap resumes")
+        point(0.2).tap()
+        XCTAssertTrue(picture(app, playing: false).waitForExistence(timeout: 5))
         // A sideways swipe without holding never seeks; holding first and then dragging does.
         point(0.2).press(forDuration: 0.05, thenDragTo: point(0.8)); sleep(1)
         XCTAssertLessThan(abs(percent() - start), 3, "a quick sideways swipe does not seek")
         point(0.2).press(forDuration: 0.8, thenDragTo: point(0.7)); sleep(1)
         capture("20-hold-drag-seek")
         XCTAssertGreaterThan(percent(), start + 5, "holding and dragging right moves ahead")
-        // Hidden controls stay in the tree at zero opacity; with them gone the picture's touch area fills the screen.
-        point(0.85).tap(); sleep(1)
-        capture("22-tap-hides")
-        XCTAssertEqual(video.frame.minY, 0, "a tap hides the controls")
-        point(0.15).tap(); sleep(1)
-        XCTAssertGreaterThan(video.frame.minY, 0, "a second tap shows them")
-        point(0.5).doubleTap()
-        XCTAssertTrue(app.buttons["暂停"].waitForExistence(timeout: 5), "double tap in the middle resumes")
+        point(0.5).tap()
+        XCTAssertTrue(picture(app, playing: true).waitForExistence(timeout: 5))
         app.buttons["player.dramaTitle"].tap()
         XCTAssertTrue(app.navigationBars["剧集详情"].waitForExistence(timeout: 5))
         capture("21-detail-over-player")
         app.buttons["完成"].tap()
-        XCTAssertTrue(app.buttons["暂停"].waitForExistence(timeout: 5), "closing the detail page resumes playback")
+        XCTAssertTrue(picture(app, playing: true).waitForExistence(timeout: 5), "closing the detail page resumes playback")
+
+        XCUIDevice.shared.orientation = .landscapeLeft
+        defer { XCUIDevice.shared.orientation = .portrait }
+        let light = app.buttons["player.brightness"]
+        XCTAssertTrue(light.waitForExistence(timeout: 8))
+        point(0.5).doubleTap()
+        XCTAssertTrue(picture(app, playing: false).waitForExistence(timeout: 4))
+        point(0.5).tap()
+        XCTAssertTrue(picture(app, playing: false).exists)
+        point(0.5).tap()
+        XCTAssertTrue(light.waitForExistence(timeout: 3))
+        light.tap()
+        let brightness = app.sliders["亮度"]
+        XCTAssertTrue(brightness.waitForExistence(timeout: 3))
+        let brightnessBefore = brightness.normalizedSliderPosition
+        brightness.adjust(toNormalizedSliderPosition: brightnessBefore > 0.5 ? 0.3 : 0.7)
+        XCTAssertGreaterThan(abs(brightness.normalizedSliderPosition - brightnessBefore), 0.1)
+        brightness.adjust(toNormalizedSliderPosition: brightnessBefore)
+        app.buttons["player.volume"].tap()
+        XCTAssertTrue(app.staticTexts["音量"].exists)
+        point(0.5).doubleTap()
+        XCTAssertTrue(picture(app, playing: true).waitForExistence(timeout: 4))
+
     }
 
     private func capture(_ name: String) {
