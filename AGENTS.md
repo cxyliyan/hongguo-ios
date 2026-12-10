@@ -1,10 +1,16 @@
 # 项目记忆
 
+## Fork 二次开发
+
+- 本仓库是 `cxyliyan/hongguo-ios`（`origin`）。`OOIUa/hongguo-ios` 是只读上游（`upstream`）。只向自己的 Fork 推送，不向原作者或 Android 仓库推送。
+- 默认在 `dev` 开发、测试和提交。开始前检查 `git status -sb`。若在干净的 `main`，先切换到已有的 `dev`。遇到未提交改动、其他工作分支或用户指定的分支时，先保护现有工作，遵循本次任务要求。
+- `main` 仅跟踪 `upstream/main`，只允许快进同步，不在其上开发、创建合并提交或强推。定时同步工作流保存在 `dev`，启用时需将 GitHub 默认分支设为 `dev`。
+- 仅在用户要求合入上游更新时，在干净的 `dev` 上执行 `git fetch origin`，检查 `git log --oneline HEAD..origin/main`，然后 `git merge origin/main` 并验证。不要自动把上游改动合入 `dev`。
+- 下文的原仓库身份和发布地址属于上游项目。Fork 开发沿用本地 Git 身份，不冒用原作者身份。独立发版前先核对发布仓库、分支、脚本中的提交身份和应用更新源。
+
 ## 用户已确认的交付方式
 
 - iOS 原生移植项目，Android 参考仓库为 https://github.com/OOIUa/hongguo-android 。
-- iOS 代码独立托管于公开仓库 `OOIUa/hongguo-ios`；不要向 Android 仓库推送 iOS 代码。
-- Git 作者和提交者统一使用 `OOIUa <79910828+OOIUa@users.noreply.github.com>`，包括发布脚本生成的更新源提交。
 - 用户先在自己的 iPhone 测试，已有自己的测试签名。**每次只打包无签名 iPhone IPA**，由用户自行签名安装。
 - 构建始终传入 `CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=''`。不申请、生成、导入或提交签名证书、描述文件、私钥。
 - 无签名 IPA 不能直接在设备自安装。更新页应提供校验后导出给签名工具的流程，不能显示虚假的“安装完成”。

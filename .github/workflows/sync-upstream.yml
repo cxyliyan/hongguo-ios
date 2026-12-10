@@ -1,0 +1,41 @@
+name: Sync upstream main
+
+on:
+  schedule:
+    - cron: '17 0 * * *' # 每天北京时间 08:17
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream-main
+
+jobs:
+  sync:
+    if: github.repository == 'cxyliyan/hongguo-ios' && github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Fast-forward main without checking out upstream code
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git init --bare -q sync.git
+          cd sync.git
+          git remote add origin https://github.com/cxyliyan/hongguo-ios.git
+          git remote add upstream https://github.com/OOIUa/hongguo-ios.git
+          git fetch --no-tags origin main
+          git fetch --no-tags upstream main
+
+          if [[ "$(git rev-parse origin/main)" == "$(git rev-parse upstream/main)" ]]; then
+            echo "main 已与上游一致。"
+            exit 0
+          fi
+          if ! git merge-base --is-ancestor origin/main upstream/main; then
+            echo "::error::main 存在上游没有的提交，已停止同步。请检查分支差异。"
+            exit 1
+          fi
+          git -c credential.helper='!gh auth git-credential' push origin refs/remotes/upstream/main:refs/heads/main
