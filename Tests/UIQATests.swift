@@ -224,18 +224,44 @@ final class HongguoQATests: XCTestCase {
         XCTAssertTrue(picture(app, playing: false).exists)
         point(0.5).tap()
         XCTAssertTrue(light.waitForExistence(timeout: 3))
+        let sound = app.buttons["player.volume"]
+        let lock = app.buttons["player.touchLock"]
+        XCTAssertLessThan(light.frame.midX, video.frame.midX)
+        XCTAssertGreaterThan(sound.frame.midX, video.frame.midX)
+        XCTAssertLessThan(lock.frame.midY, sound.frame.midY)
+        XCTAssertEqual(lock.value as? String, "未锁定")
+        lock.tap()
+        let unlock = app.buttons["player.touchUnlock"]
+        XCTAssertTrue(unlock.waitForExistence(timeout: 3))
+        XCTAssertEqual(unlock.value as? String, "已锁定")
+        XCTAssertFalse(light.exists)
+        unlock.tap()
+        XCTAssertTrue(light.waitForExistence(timeout: 3))
         light.tap()
-        let brightness = app.sliders["亮度"]
+        let brightness = app.descendants(matching: .any).matching(identifier: "player.brightness.slider").firstMatch
         XCTAssertTrue(brightness.waitForExistence(timeout: 3))
-        let brightnessBefore = brightness.normalizedSliderPosition
-        brightness.adjust(toNormalizedSliderPosition: brightnessBefore > 0.5 ? 0.3 : 0.7)
-        XCTAssertGreaterThan(abs(brightness.normalizedSliderPosition - brightnessBefore), 0.1)
-        brightness.adjust(toNormalizedSliderPosition: brightnessBefore)
-        app.buttons["player.volume"].tap()
-        XCTAssertTrue(app.staticTexts["音量"].exists)
+        XCTAssertGreaterThan(brightness.frame.height, brightness.frame.width * 2)
+        XCTAssertLessThan(brightness.frame.midX, video.frame.midX)
+        XCTAssertFalse(sound.exists)
+        func level(_ control: XCUIElement) -> Double {
+            Double((control.value as? String ?? "").filter { $0.isNumber }) ?? -1
+        }
+        let previous = level(brightness)
+        XCTAssertTrue((0...100).contains(previous))
+        let adjustedY = previous > 50 ? 0.75 : 0.25
+        brightness.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).press(forDuration: 0.1, thenDragTo:
+            brightness.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: adjustedY)))
+        XCTAssertGreaterThan(abs(level(brightness) - previous), 10)
+        brightness.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: CGFloat(1 - previous / 100))).tap()
+        point(0.5).tap()
+        sound.tap()
+        let volume = app.descendants(matching: .any).matching(identifier: "player.volume.slider").firstMatch
+        XCTAssertTrue(volume.waitForExistence(timeout: 3))
+        XCTAssertGreaterThan(volume.frame.midX, video.frame.midX)
+        XCTAssertGreaterThan(volume.frame.height, volume.frame.width * 2)
+        point(0.5).tap()
         point(0.5).doubleTap()
         XCTAssertTrue(picture(app, playing: true).waitForExistence(timeout: 4))
-
     }
 
     private func capture(_ name: String) {

@@ -43,11 +43,9 @@ struct PlayerScreen: View {
     @State private var seekDragStart: Double?
     /// Set when the episode changed under a hold-then-drag; the rest of that gesture moves nothing.
     @State private var seekDragAbandoned = false
-    private enum Adjustment { case brightness, volume }
-    @State private var adjustment: Adjustment?
-    @State private var brightness = 0.5
+    @State private var adjustment: PlayerAdjustment?
     /// Holding for 2× hides the same elements, for as long as the hold lasts.
-    private var chromeHidden: Bool { touchLocked || cleanScreen || session.holding }
+    private var chromeHidden: Bool { touchLocked || cleanScreen || session.holding || adjustment != nil }
     private var playerPanelOpen: Bool { episodesVisible || speedsVisible || danmakuVisible || commentsVisible || detailVisible || moreVisible }
     private var loadingPhase: PlayerLoadingPhase { PlayerLoadingPhase(ticket: session.playID, waiting: session.preparing || session.buffering || (!session.rendered && session.player != nil)) }
     /// Just under a picture wider than tall, as in the official app.
@@ -179,7 +177,7 @@ struct PlayerScreen: View {
                 }
             }
             // Anything the viewer has to act on brings the controls back: an error, the end of the last episode, a pause they did not ask for.
-            .onChange(of: session.error) { error in if error != nil { cleanScreen = false } }
+            .onChange(of: session.error) { error in if error != nil { cleanScreen = false; adjustment = nil } }
             .onChange(of: session.endMessage) { message in if message != nil { cleanScreen = false } }
             .onChange(of: session.isPlaying) { playing in
                 if !playing, !session.buffering, !session.preparing, session.rendered, !dragging, !sliding { cleanScreen = false }
@@ -258,7 +256,7 @@ struct PlayerScreen: View {
                     .padding(.horizontal, landscape ? 20 : 14)
                     .padding(.top, 6)
                 Spacer(minLength: 10)
-                if dragging || sliding { EmptyView() }
+                if dragging || sliding || adjustment != nil { EmptyView() }
                 else if let error = session.error { errorPanel(error) }
                 else if loadingPhase.waiting {
                     if loadingAllowedFor == loadingPhase {
@@ -287,17 +285,22 @@ struct PlayerScreen: View {
                 }
             }.zIndex(2)
                 .allowsHitTesting(!sliding && !touchLocked).accessibilityHidden(touchLocked)
-            if landscape, !surface.pipActive, touchLocked || !chromeHidden {
-                PlayerTouchLock(locked: $touchLocked, alwaysShow: voiceOver || switchControl)
-                    .zIndex(3)
+            if landscape {
+                if !surface.pipActive && (touchLocked || adjustment != nil || !chromeHidden) {
+                    PlayerSideControls(adjustment: $adjustment, locked: $touchLocked,
+                                       videoSize: session.videoSize, alwaysShow: voiceOver || switchControl)
+                        .allowsHitTesting(!dragging && !sliding)
+                        .zIndex(3)
+                }
+            } else {
+                chrome { playerActions }
+                    .padding(.trailing, 12)
+                    .padding(.bottom, 114)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                    .allowsHitTesting(!sliding && !touchLocked)
+                    .accessibilityHidden(touchLocked)
+                    .zIndex(2.2)
             }
-            chrome { playerActions }
-                .padding(.trailing, 12)
-                .padding(.bottom, landscape ? 96 : 114)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-                .allowsHitTesting(!sliding && !touchLocked)
-                .accessibilityHidden(touchLocked)
-                .zIndex(2.2)
         }
         .animation(.easeOut(duration: 0.18), value: chromeHidden)
     }
@@ -687,7 +690,8 @@ struct PlayerScreen: View {
     private var playerActions: some View {
         let favorited = model.isFavorite(session.detail.drama)
         let favoriteBusy = model.isFavoriteBusy(session.detail.drama)
-        return VStack(spacing: 7) {
+        let layout = landscape ? AnyLayout(HStackLayout(spacing: 4)) : AnyLayout(VStackLayout(spacing: 7))
+        return layout {
             Button { model.toggleFavorite(session.detail.drama) } label: {
                 VStack(spacing: 3) {
                     if favoriteBusy {
@@ -698,8 +702,8 @@ struct PlayerScreen: View {
                             .foregroundStyle(favorited ? .yellow : .white)
                             .frame(height: 28)
                     }
-                    Text(favorited ? "已收藏" : "收藏").font(.caption2.weight(.medium))
-                }.frame(minHeight: 48).frame(width: 52).contentShape(Rectangle())
+                    if !landscape { Text(favorited ? "已收藏" : "收藏").font(.caption2.weight(.medium)) }
+                }.frame(width: landscape ? 44 : 52, height: landscape ? 44 : 48).contentShape(Rectangle())
             }
             .disabled(favoriteBusy)
             .accessibilityLabel(favorited ? "取消收藏" : "收藏")
@@ -708,8 +712,8 @@ struct PlayerScreen: View {
             Button(action: openComments) {
                 VStack(spacing: 3) {
                     Image(systemName: "bubble.left").font(.system(size: 24, weight: .semibold)).frame(height: 28)
-                    Text("评论").font(.caption2.weight(.medium))
-                }.frame(minHeight: 48).frame(width: 52).contentShape(Rectangle())
+                    if !landscape { Text("评论").font(.caption2.weight(.medium)) }
+                }.frame(width: landscape ? 44 : 52, height: landscape ? 44 : 48).contentShape(Rectangle())
             }
             .accessibilityLabel("本集评论")
             .accessibilityIdentifier("player.episodeComments")
@@ -831,25 +835,13 @@ struct PlayerScreen: View {
     private func landscapeBottomBar(compact: Bool) -> some View {
         VStack(alignment: .leading, spacing: compact ? 6 : 13) {
             HStack(spacing: 10) {
-                adjustmentButton(.brightness)
-                switch adjustment {
-                case .brightness:
-                    Text("亮度").font(.caption)
-                    Slider(value: Binding(get: { brightness }, set: { brightness = SystemBrightnessController.setLevel($0) }), in: 0...1)
-                        .tint(.white).accessibilityLabel("亮度")
-                    Text("\(Int((brightness * 100).rounded()))%").font(.caption.monospacedDigit())
-                case .volume:
-                    Text("音量").font(.caption)
-                    PlayerVolumeSlider().frame(maxWidth: .infinity).frame(height: 24)
-                case nil:
-                    Text(timeLabel(session.scrubbing ? session.previewPosition : session.position)).font(.caption.monospacedDigit()).frame(minWidth: 36)
-                    Slider(value: Binding(get: { session.scrubbing ? session.previewPosition : session.position }, set: { session.previewPosition = $0 }), in: 0...max(session.duration, 1), onEditingChanged: session.setSeeking).tint(Color(hex: 0xF08058)).disabled(session.duration <= 0).accessibilityLabel("播放进度")
-                    Text(timeLabel(session.duration)).font(.caption.monospacedDigit()).foregroundStyle(.white.opacity(0.6)).frame(minWidth: 36)
-                }
-                adjustmentButton(.volume)
+                Text(timeLabel(session.scrubbing ? session.previewPosition : session.position)).font(.caption.monospacedDigit()).frame(minWidth: 36)
+                Slider(value: Binding(get: { session.scrubbing ? session.previewPosition : session.position }, set: { session.previewPosition = $0 }), in: 0...max(session.duration, 1), onEditingChanged: session.setSeeking).tint(Color(hex: 0xF08058)).disabled(session.duration <= 0).accessibilityLabel("播放进度")
+                Text(timeLabel(session.duration)).font(.caption.monospacedDigit()).foregroundStyle(.white.opacity(0.6)).frame(minWidth: 36)
             }
             HStack(spacing: 8) {
                 Button(action: session.toggle) { Image(systemName: session.isPlaying ? "pause.fill" : "play.fill").frame(width: 38, height: 44).contentShape(Rectangle()) }.disabled(session.player == nil).accessibilityLabel(session.isPlaying ? "暂停" : "播放")
+                playerActions
                 Spacer(minLength: 0)
                 DanmakuControl(enabled: model.danmaku.enabled,
                     onToggle: { var next = model.danmaku; next.enabled.toggle(); session.app.setDanmaku(next) },
@@ -859,26 +851,6 @@ struct PlayerScreen: View {
                 Button(action: exitFullScreen) { Image(systemName: "arrow.down.right.and.arrow.up.left").frame(width: 40, height: 44).contentShape(Rectangle()) }.accessibilityLabel("退出全屏").accessibilityIdentifier("player.exitFullScreen")
             }.buttonStyle(.plain)
         }
-    }
-
-    private func adjustmentButton(_ kind: Adjustment) -> some View {
-        let isBrightness = kind == .brightness
-        return Button {
-            if adjustment == kind { adjustment = nil }
-            else {
-                if isBrightness { brightness = SystemBrightnessController.currentLevel() }
-                adjustment = kind
-            }
-        } label: {
-            Image(systemName: isBrightness ? "sun.max.fill" : "speaker.wave.2.fill")
-                .foregroundStyle(adjustment == kind ? Color(hex: 0xF08058) : .white)
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(isBrightness ? "调节亮度" : "调节音量")
-        .accessibilityAddTraits(adjustment == kind ? .isSelected : [])
-        .accessibilityIdentifier(isBrightness ? "player.brightness" : "player.volume")
     }
 
     private var episodeSheet: some View {
@@ -1140,39 +1112,4 @@ private struct VideoGestureView: UIViewRepresentable {
 private struct PlayerLoadingPhase: Equatable {
     let ticket: UUID
     let waiting: Bool
-}
-
-private struct PlayerTouchLock: View {
-    @Binding var locked: Bool
-    let alwaysShow: Bool
-    @State private var reveal = 0
-    @State private var showUnlock = true
-
-    var body: some View {
-        ZStack(alignment: .leading) {
-            if locked {
-                Color.clear.contentShape(Rectangle()).ignoresSafeArea()
-                    .onTapGesture { reveal += 1; showUnlock = true }
-                    .accessibilityHidden(true)
-            }
-            if !locked || showUnlock || alwaysShow {
-                Button {
-                    locked.toggle()
-                    showUnlock = true
-                } label: {
-                    Image(systemName: locked ? "lock.open.fill" : "lock.fill")
-                        .frame(width: 48, height: 48).background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 12))
-                }
-                .buttonStyle(.plain).padding(.leading, 12)
-                .accessibilityLabel(locked ? "解锁播放器" : "锁定播放器")
-                .accessibilityIdentifier(locked ? "player.touchUnlock" : "player.touchLock")
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .task(id: "\(locked)-\(reveal)-\(alwaysShow)") {
-            guard locked, !alwaysShow else { return }
-            try? await Task.sleep(for: .seconds(4))
-            if !Task.isCancelled { showUnlock = false }
-        }
-    }
 }
