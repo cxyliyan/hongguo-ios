@@ -398,6 +398,7 @@ struct ThemePreview: View {
 
 /// 播放设置：自动连播、预加载、画中画、默认清晰度、默认倍速、默认开启官方弹幕。
 struct PlaybackSettingsView: View {
+    @AppStorage("videoCacheLimitMB") private var cacheLimitMB = 512
     @EnvironmentObject private var model: AppModel
 
     private var danmakuEnabledBinding: Binding<Bool> {
@@ -416,8 +417,6 @@ struct PlaybackSettingsView: View {
             Section {
                 Toggle("自动连播下一集", isOn: $model.autoNext)
                     .accessibilityIdentifier("settings.autoNext")
-                Toggle("下一集预加载", isOn: $model.preloadNext)
-                    .accessibilityIdentifier("settings.preloadNext")
                 Toggle("离开应用时自动进入画中画", isOn: $model.automaticPictureInPicture)
                     .accessibilityIdentifier("settings.autoPiP")
                 Toggle("后台播放（息屏听剧）", isOn: $model.backgroundPlayback)
@@ -427,7 +426,34 @@ struct PlaybackSettingsView: View {
             } header: {
                 Text("播放行为")
             } footer: {
-                Text("预加载会在当前集缓存完成后提前准备下一集，可能使用较多流量和存储空间，默认关闭。开启后台播放后，切出应用或锁屏时可继续播放音频并支持锁屏控制。开启竖屏默认隐藏状态栏后，竖屏播放自动隐藏顶部时间与电量栏；也可随时双指放大进入竖屏沉浸、双指捏合退出。")
+                Text("开启后台播放后，切出应用或锁屏时可继续播放音频并支持锁屏控制。开启竖屏默认隐藏状态栏后，竖屏播放自动隐藏顶部时间与电量栏；也可随时双指放大进入竖屏沉浸、双指捏合退出。")
+            }
+
+            Section {
+                Toggle("智能预加载", isOn: $model.preloadNext)
+                    .accessibilityIdentifier("settings.preloadNext")
+                if model.preloadNext {
+                    Picker("预加载集数", selection: $model.preloadCount) {
+                        ForEach([1, 2, 3, 5], id: \.self) { count in
+                            Text("\(count) 集").tag(count)
+                        }
+                    }
+                    .accessibilityIdentifier("settings.preloadCount")
+                }
+                Picker("视频缓存上限", selection: $cacheLimitMB) {
+                    Text("256 MB").tag(256)
+                    Text("512 MB").tag(512)
+                    Text("1 GB").tag(1024)
+                }
+                .onChange(of: cacheLimitMB) { megabytes in
+                    Task { await ProgressiveCache.shared.setLimit(megabytes * 1024 * 1024) }
+                }
+            } header: {
+                Text("视频缓存")
+            } footer: {
+                if model.preloadNext {
+                    Text("Wi-Fi 和蜂窝网络使用相同的预加载集数，会消耗移动数据。")
+                }
             }
 
             Section {

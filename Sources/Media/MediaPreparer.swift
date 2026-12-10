@@ -3,7 +3,7 @@ import Foundation
 import AVFoundation
 import CryptoKit
 
-/// Complete-file preparation is retained for optional next-episode preloading and legacy caches.
+/// Full-file preparation remains available for legacy files and standalone media checks.
 /// A final file is visible only after download, CENC processing and validation succeed.
 actor MediaPreparer {
     static let shared = MediaPreparer()
@@ -109,6 +109,14 @@ actor MediaPreparer {
     func unpin(_ url: URL) {
         let count = pins[url, default: 0] - 1
         if count <= 0 { pins.removeValue(forKey: url) } else { pins[url] = count }
+    }
+
+    /// Reserve space for any old complete movies without evicting an active player.
+    func trimLegacyCache(to budget: Int) -> Int {
+        guard fm.fileExists(atPath: root.path) else { return 0 }
+        try? pruneCache(reserving: max(0, limit - budget), protected: [])
+        let files = (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.fileSizeKey])) ?? []
+        return files.reduce(0) { $0 + ((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
     }
 
     /// Bytes on disk in both playback caches (prepared episodes and progressive chunks).

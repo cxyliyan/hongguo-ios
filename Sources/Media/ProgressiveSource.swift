@@ -16,6 +16,8 @@ actor ProgressiveSource {
     private var order: [Int] = []
     private var pending: [Int: Pending] = [:]
     private var available: Set<Int> = []
+    private var persisted: Set<Int> = []
+    private var preloadCursor = 0
     private var sampleMemory: [Int: Data] = [:]
     private var sampleOrder: [Int] = []
     private var paused = false
@@ -77,7 +79,9 @@ actor ProgressiveSource {
         guard !closed else { await cache.release(key); throw CancellationError() }
         cacheKey = key
         try Task.checkCancellation()
-        for (index, bytes) in memory { try? await cache.store(bytes, key: key, block: index) }
+        for (index, bytes) in memory {
+            if (try? await cache.store(bytes, key: key, block: index)) == true { persisted.insert(index) }
+        }
         plan = descriptor
         if let probe = descriptor.probe, let key = descriptor.key {
             let cipher = try await raw(at: probe.offset, count: probe.size)
@@ -90,6 +94,29 @@ actor ProgressiveSource {
         let bytes = available.reduce(0) { $0 + min(ProgressiveCache.blockSize, length - $1 * ProgressiveCache.blockSize) }
         return Metrics(length: length, networkBytes: networkBytes, availableBytes: bytes)
     }
+    /// Warm the same verified, encrypted blocks that the resource loader reads.
+    /// Keep going only when bytes have made it to disk, not merely to the memory LRU.
+    func prefetchNextBlock(openingOnly: Bool = false) async throws -> Bool {
+        try await waitUntilResumed()
+        guard let key = cacheKey else { throw CancellationError() }
+        // Estimate six seconds from the movie header. Bound the initial burst
+        // for variable-rate videos, then let the player request precise samples.
+        let openingBytes = plan?.duration.map { Int(Double(length) * min(1, 6 / $0)) } ?? 1024 * 1024
+        let target = openingOnly ? min(length, min(4 * 1024 * 1024, openingBytes)) : length
+        let count = (target + ProgressiveCache.blockSize - 1) / ProgressiveCache.blockSize
+        while preloadCursor < count && persisted.contains(preloadCursor) { preloadCursor += 1 }
+        if preloadCursor >= count { return true }
+        let index = preloadCursor
+        let bytes = try await block(index)
+        try Task.checkCancellation()
+        if !persisted.contains(index) {
+            guard try await cache.store(bytes, key: key, block: index) else { throw MediaError.tooLarge }
+            persisted.insert(index)
+        }
+        preloadCursor = max(preloadCursor, index + 1)
+        return preloadCursor >= count
+    }
+
     func read(at offset: Int, count: Int) async throws -> Data {
         try await waitUntilResumed()
         guard !closed, let plan, offset >= 0, count >= 0, count <= ProgressiveCache.blockSize,
@@ -155,8 +182,12 @@ actor ProgressiveSource {
         guard start >= 0, start < end else { throw MediaError.invalidMedia }
         if let key = cacheKey, let data = await cache.read(key: key, block: index, expected: end - start) {
             guard !closed else { throw CancellationError() }
-            remember(data, block: index); available.insert(index); report(); return data
+            remember(data, block: index); available.insert(index); persisted.insert(index); report(); return data
         }
+        // A foreground read may have completed during the disk lookup.
+        try Task.checkCancellation()
+        guard !closed else { throw CancellationError() }
+        if let data = memory[index] { return data }
         let loading: Pending
         if let existing = pending[index] { loading = existing }
         else {
@@ -185,7 +216,7 @@ actor ProgressiveSource {
         guard !closed, pending[block]?.id == identifier else { throw CancellationError() }
         pending.removeValue(forKey: block); networkBytes += data.count
         remember(data, block: block); available.insert(block); report()
-        if let key = cacheKey { try? await cache.store(data, key: key, block: block) }
+        if let key = cacheKey, (try? await cache.store(data, key: key, block: block)) == true { persisted.insert(block) }
         try Task.checkCancellation()
         guard !closed else { throw CancellationError() }
     }
@@ -220,12 +251,12 @@ actor ProgressiveSource {
         guard !closed else { throw CancellationError() }
     }
     private func cancelWaiter(_ id: UUID) { waiters.removeValue(forKey: id)?.resume(throwing: CancellationError()) }
-    func close() async {
+    func close(discardCache: Bool = false) async {
         guard !closed else { return }
         closed = true
         let values = waiters.values; waiters.removeAll(); for waiter in values { waiter.resume(throwing: CancellationError()) }
         for value in pending.values { value.task.cancel() }; pending.removeAll()
         memory.removeAll(); sampleMemory.removeAll()
-        if let key = cacheKey { cacheKey = nil; await cache.release(key) }
+        if let key = cacheKey { cacheKey = nil; await cache.release(key, discard: discardCache) }
     }
 }

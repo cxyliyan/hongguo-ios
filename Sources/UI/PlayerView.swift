@@ -40,6 +40,7 @@ struct PlayerScreen: View {
     @State private var landscape = false
     @State private var touchLocked = false
     @State private var loadingAllowedFor: PlayerLoadingPhase?
+    @State private var longWaitFor: PlayerLoadingPhase?
     /// Where the progress was when a hold-then-drag began; set while that drag moves the progress.
     @State private var seekDragStart: Double?
     /// Set when the episode changed under a hold-then-drag; the rest of that gesture moves nothing.
@@ -53,8 +54,7 @@ struct PlayerScreen: View {
     /// Holding for 2× hides the same elements, for as long as the hold lasts.
     private var chromeHidden: Bool { touchLocked || cleanScreen || session.holding }
     private var playerPanelOpen: Bool { episodesVisible || speedsVisible || danmakuVisible || commentsVisible || detailVisible || moreVisible }
-    private var loadingPhase: PlayerLoadingPhase { PlayerLoadingPhase(ticket: session.playID, rendered: session.rendered) }
-    private var showsLoading: Bool { (!session.switchedEpisode && !session.seamlessTransition) || loadingAllowedFor == loadingPhase }
+    private var loadingPhase: PlayerLoadingPhase { PlayerLoadingPhase(ticket: session.playID, waiting: session.preparing || session.buffering || (!session.rendered && session.player != nil)) }
     /// Just under a picture wider than tall, as in the official app.
     private var fullScreenOffered: Bool {
         !landscape && !chromeHidden && session.rendered && session.error == nil && !dragging && !sliding && !surface.pipActive
@@ -147,9 +147,15 @@ struct PlayerScreen: View {
             .onChange(of: landscape) { _ in touchLocked = false; cleanScreen = false; clearLandscapeGestureHud() }
             .onChange(of: touchLocked) { _ in cleanScreen = false; session.endHold(); clearLandscapeGestureHud() }
             .task(id: loadingPhase) { [phase = loadingPhase] in
-                guard session.switchedEpisode || session.seamlessTransition else { return }
-                try? await Task.sleep(for: .milliseconds(300))
-                if !Task.isCancelled { loadingAllowedFor = phase }
+                loadingAllowedFor = nil
+                longWaitFor = nil
+                guard phase.waiting else { return }
+                do {
+                    try await Task.sleep(for: .milliseconds(800))
+                    loadingAllowedFor = phase
+                    try await Task.sleep(for: .milliseconds(2200))
+                    longWaitFor = phase
+                } catch { return }
             }
             // An episode that changes mid-drag (autoplay at the end of a 2× hold, for example) ends that drag. The
             // gesture view's own cancellation can arrive during a view update, where its state change is dropped.
@@ -166,6 +172,7 @@ struct PlayerScreen: View {
             .onChange(of: moreVisible) { shown in if shown { session.endHold(); clearLandscapeGestureHud() } }
             .onChange(of: detailVisible) { shown in if shown { session.endHold(); clearLandscapeGestureHud() } }
             .onChange(of: surface.pipActive) { active in if active { clearLandscapeGestureHud() } }
+            .onChange(of: session.app.preloadCount) { _ in session.preferencesChanged() }
             .onChange(of: session.app.preloadNext) { _ in session.preferencesChanged() }
             .onChange(of: session.app.autoNext) { _ in session.preferencesChanged() }
             .onChange(of: session.app.backgroundPlayback) { _ in session.preferencesChanged() }
@@ -264,13 +271,16 @@ struct PlayerScreen: View {
                 Spacer(minLength: 10)
                 if dragging || sliding { EmptyView() }
                 else if let error = session.error { errorPanel(error) }
-                else if session.preparing {
-                    if showsLoading { preparationPanel.allowsHitTesting(false) }
+                else if loadingPhase.waiting {
+                    if loadingAllowedFor == loadingPhase {
+                        VStack(spacing: 8) {
+                            ProgressView().tint(.white)
+                            if longWaitFor == loadingPhase { Text("正在缓冲…").font(.footnote) }
+                        }
+                        .allowsHitTesting(false)
+                    }
                 }
                 else if chromeHidden { EmptyView() }
-                else if session.buffering || (!session.rendered && session.player != nil) {
-                    if showsLoading { ProgressView().tint(.white).scaleEffect(1.4).allowsHitTesting(false) }
-                }
                 else if !session.isPlaying && session.player != nil {
                     Button(action: session.toggle) {
                         RoundedPlayIcon(size: 64)
@@ -800,10 +810,6 @@ struct PlayerScreen: View {
         .buttonStyle(.plain)
     }
 
-    private var preparationPanel: some View {
-        VStack(spacing: 15) { ProgressView().tint(.white).scaleEffect(1.2); Text(session.stage).font(.subheadline); Text("正在准备首帧，无需等待整集下载").font(.caption2).foregroundStyle(.white.opacity(0.5)) }.padding(25).background(.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 20))
-    }
-
     private func errorPanel(_ message: String) -> some View {
         VStack(spacing: 16) { Image(systemName: "exclamationmark.circle").font(.largeTitle); Text(message).font(.subheadline).multilineTextAlignment(.center).lineLimit(5); HStack(spacing: 15) { Button("重试", action: session.retry).buttonStyle(.borderedProminent).tint(Color(hex: 0xC94426)); Button("选择其他集") { episodesVisible = true }.buttonStyle(.bordered) } }.padding(25).background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 20))
     }
@@ -1248,7 +1254,7 @@ private struct VideoGestureView: UIViewRepresentable {
 
 private struct PlayerLoadingPhase: Equatable {
     let ticket: UUID
-    let rendered: Bool
+    let waiting: Bool
 }
 
 private struct PlayerTouchLock: View {

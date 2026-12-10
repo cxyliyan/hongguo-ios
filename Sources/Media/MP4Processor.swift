@@ -99,6 +99,7 @@ enum MP4Processor {
     struct StreamPatch: Sendable { let offset: Int; let data: Data }
     struct StreamPlan: Sendable {
         let length: Int
+        let duration: Double?
         let patches: [StreamPatch]
         let samples: [Sample]
         let key: Data?
@@ -130,7 +131,7 @@ enum MP4Processor {
         if encrypted { try repair(&bytes, boxes: roots) }
         var patches = [StreamPatch(offset: moovOffset, data: Data(bytes))]
         if encrypted { patches += psshOffsets.map { StreamPatch(offset: $0 + 4, data: Data("free".utf8)) } }
-        return StreamPlan(length: length, patches: patches, samples: all,
+        return StreamPlan(length: length, duration: try? movieDuration(bytes: bytes, moov: roots[0]), patches: patches, samples: all,
                           key: encrypted ? try SpadeKey.decode(spade) : nil,
                           probe: video?.samples.first(where: { $0.size >= 8 }), nalLength: video?.nalLengthBytes ?? 4)
     }
@@ -151,8 +152,7 @@ enum MP4Processor {
         if requirePlain { guard try readTracks(bytes, moov: roots[0], layout: layout).isEmpty else { throw MediaError.unsupported } }
     }
 
-    private static func validateDuration(_ expected: WebEpisodeDuration?, bytes: [UInt8], moov: Box) throws {
-        guard let expected else { return }
+    private static func movieDuration(bytes: [UInt8], moov: Box) throws -> Double {
         let header = try moov.require("mvhd")
         try require(header, 4)
         let timescale: Int, ticks: Int
@@ -170,7 +170,12 @@ enum MP4Processor {
             throw MediaError.invalidMedia
         }
         guard timescale > 0, ticks > 0 else { throw MediaError.invalidMedia }
-        let seconds = Double(ticks) / Double(timescale)
+        return Double(ticks) / Double(timescale)
+    }
+
+    private static func validateDuration(_ expected: WebEpisodeDuration?, bytes: [UInt8], moov: Box) throws {
+        guard let expected else { return }
+        let seconds = try movieDuration(bytes: bytes, moov: moov)
         switch expected {
         case .declared(let duration):
             // The page may round the episode length to a whole second.

@@ -7,17 +7,20 @@ import QuartzCore
 private actor FixtureServer {
     let data: Data
     var requests: [Range<Int>] = []
+    var offline = false
     var delay: UInt64
     let delayAfterFirst: Bool
     init(_ data: Data, delay: UInt64 = 0, delayAfterFirst: Bool = false) { self.data = data; self.delay = delay; self.delayAfterFirst = delayAfterFirst }
     func fetch(_ range: Range<Int>) async throws -> MediaRangeReply {
         requests.append(range)
+        if offline { throw MediaError.transport }
         if delay > 0 && (!delayAfterFirst || requests.count > 1) { try await Task.sleep(nanoseconds: delay) }
         try Task.checkCancellation()
         guard range.lowerBound < data.count else { throw MediaError.invalidMedia }
         return MediaRangeReply(data: data.subdata(in: range.lowerBound..<min(range.upperBound, data.count)), total: data.count)
     }
     func requested() -> [Range<Int>] { requests }
+    func disconnect() { offline = true }
     func setDelay(_ value: UInt64) { delay = value }
 }
 
@@ -79,6 +82,9 @@ private func check(_ condition: Bool, _ label: String) throws {
         playback.close(); await source.close()
 
         try await playerChecks(fixture: fixture, track: track, cache: cache)
+        try await rollingCacheChecks(fixture: fixture, track: track, root: base.appendingPathComponent("rolling"))
+
+        try await offlineQueueChecks(fixture: fixture, track: track, cache: cache)
 
         // A new owner must reuse verified disk blocks, without relying on the previous actor's memory.
         let server2 = FixtureServer(fixture.encrypted)
@@ -155,6 +161,47 @@ private func check(_ condition: Bool, _ label: String) throws {
         print("PASS 8/16-byte IVs, plain MP4, cache cleanup; no external network used")
     }
 
+    private static func rollingCacheChecks(fixture: ProgressiveFixture, track: VideoTrack, root: URL) async throws {
+        let cache = ProgressiveCache(root: root)
+        let server = FixtureServer(fixture.encrypted, delay: 3_000_000)
+        let source = try await ProgressiveSource.open(track: track, episodeID: "offline", cache: cache,
+                                                      fetch: { try await server.fetch($0) })
+        // A foreground read and the background worker can miss the same disk block.
+        async let foreground = source.read(at: ProgressiveCache.blockSize + 64, count: 32)
+        while try await !source.prefetchNextBlock(openingOnly: true) {}
+        _ = try await foreground
+        let head = await source.metrics()
+        try check(head.availableBytes < head.length && head.availableBytes > head.length / 2, "Opening prefetch did not stop around six seconds")
+        while try await !source.prefetchNextBlock() {}
+        let requests = await server.requested()
+        try check(Set(requests).count == requests.count, "Prefetch duplicated a range requested by the player")
+        let metrics = await source.metrics()
+        try check(metrics.networkBytes == metrics.length, "Some blocks were skipped or downloaded twice")
+        await server.disconnect()
+        // Read the entire decrypted movie again, including blocks evicted from the 4 MB memory cache.
+        var position = 0
+        while position < fixture.clear.count {
+            let size = min(131072, fixture.clear.count - position)
+            let bytes = try await source.read(at: position, count: size)
+            try check(bytes == fixture.clear.subdata(in: position..<(position + size)), "Incorrect offline playback bytes")
+            position += size
+        }
+        try check(await server.requested() == requests, "Offline playback tried to fetch another range")
+        await source.close(discardCache: true)
+        try check(try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty, "Rolling eviction left old episode behind")
+
+        let full = ProgressiveCache(root: root, limit: 100)
+        let limited = try await ProgressiveSource.open(track: track, episodeID: "limit", cache: full,
+                                                       fetch: { try await FixtureServer(fixture.encrypted).fetch($0) })
+        do {
+            _ = try await limited.prefetchNextBlock()
+            try check(false, "An unwritable cache was treated as an offline hit")
+        } catch MediaError.tooLarge {}
+        _ = try await limited.read(at: 0, count: 128)
+        await limited.close()
+        print("PASS opening burst, shared foreground ranges, full offline replay, rolling eviction and storage pressure")
+    }
+
     private static func preparedDurationChecks(fixture: Data, track: VideoTrack, root: URL) async throws {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let episodeID = "duration-check"
@@ -174,6 +221,54 @@ private func check(_ condition: Bool, _ label: String) throws {
             let mismatched = try await preparer.cachedPlayback(track: previewTrack, episodeID: episodeID)
             try check(mismatched == nil, "Complete-file cache returned a preview as the full episode")
         }
+    }
+
+    @MainActor private static func offlineQueueChecks(fixture: ProgressiveFixture, track: VideoTrack, cache: ProgressiveCache) async throws {
+        let server = FixtureServer(fixture.encrypted)
+        var streams = [ProgressivePlayback]()
+        for id in ["queue-a", "queue-b"] {
+            let source = try await ProgressiveSource.open(track: track, episodeID: id, cache: cache,
+                                                          fetch: { try await server.fetch($0) })
+            while try await !source.prefetchNextBlock() {}
+            streams.append(await ProgressivePlayback.make(source: source))
+        }
+        await server.disconnect()
+        let before = await server.requested()
+        let items = streams.map { AVPlayerItem(asset: $0.asset) }
+        let video = AVPlayerItemVideoOutput(pixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String:kCVPixelFormatType_32BGRA])
+        items[1].add(video)
+        let player = AVQueuePlayer(items: items)
+        defer {
+            player.pause()
+            player.removeAllItems()
+            streams.forEach { $0.close() }
+        }
+        player.automaticallyWaitsToMinimizeStalling = false
+        player.actionAtItemEnd = .advance
+        // Seeking an unready first item can complete before decoding starts and leave it paused at 8s.
+        // Prime only the first item. The second must still advance and render on its own, offline.
+        for _ in 0..<250 where items[0].status == .unknown {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try check(items[0].status == .readyToPlay, "Offline first episode did not become ready")
+        let sought = await player.seek(to: CMTime(seconds: 8, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        try check(sought, "Offline first episode seek failed")
+        let ready = await player.preroll(atRate: 1)
+        try check(ready, "Offline first episode did not buffer after seek")
+        player.playImmediately(atRate: 1)
+        var rendered = false
+        for _ in 0..<400 {
+            try await Task.sleep(for: .milliseconds(20))
+            if player.currentItem === items[1], items[1].currentTime().seconds > 0,
+               video.copyPixelBuffer(forItemTime: items[1].currentTime(), itemTimeForDisplay: nil) != nil {
+                rendered = true
+                break
+            }
+            if items.contains(where: { $0.status == .failed }) { break }
+        }
+        try check(rendered, "AVQueuePlayer failed to advance and render the next episode offline")
+        try check(await server.requested() == before, "Queue handoff attempted a network request")
+        print("PASS real AVQueuePlayer auto-advances and renders the next progressive episode with network disabled")
     }
 
     @MainActor private static func playerChecks(fixture: ProgressiveFixture, track: VideoTrack, cache: ProgressiveCache) async throws {

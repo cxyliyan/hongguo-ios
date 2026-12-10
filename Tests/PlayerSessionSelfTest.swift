@@ -11,6 +11,7 @@ struct PlaybackRequest {
 }
 @MainActor final class AppModel {
     var preloadNext = true, autoNext = true, backgroundPlayback = false
+    var preloadCount = 3
     var speed: Float = 1.5
     var playbackQuality = "auto"
     let library: LibraryStore
@@ -41,8 +42,12 @@ enum RelatedWorks { static func nextSeason(_ works: [RelatedWork]) -> RelatedWor
     var movie: URL!
     var requests = [String]()
     var cancelledID: String?
+    var offline = false
+    var delayedID: String?
     func track(episodeID: String, seriesID: String, quality: String) async throws -> VideoTrack {
         requests.append(episodeID)
+        if offline { throw URLError(.notConnectedToInternet) }
+        if delayedID == episodeID { try await Task.sleep(for: .milliseconds(350)) }
         if episodeID == cancelledID { throw CancellationError() }
         return VideoTrack(url: movie, spadeA: "", encrypted: false, definition: quality)
     }
@@ -62,16 +67,24 @@ enum RelatedWorks { static func nextSeason(_ works: [RelatedWork]) -> RelatedWor
     }
 }
 @MainActor final class ProgressivePlayback {
+    var source: ProgressivePlayback { self }
+    func prefetchNextBlock(openingOnly: Bool = false) async throws -> Bool {
+        if !openingOnly { Self.filled.append(id) }
+        return true
+    }
+    static var filled = [String]()
+    static var discarded = [String]()
+    private let id: String
     let asset: AVURLAsset
     static var openStreams = 0
-    private init(url: URL) { asset = AVURLAsset(url: url); Self.openStreams += 1 }
+    private init(url: URL, id: String) { self.id = id; asset = AVURLAsset(url: url); Self.openStreams += 1 }
     static func open(track: VideoTrack, episodeID: String, progress: (String, Double) -> Void = { _, _ in }) -> ProgressivePlayback {
         progress("", 1)
-        return ProgressivePlayback(url: track.url)
+        return ProgressivePlayback(url: track.url, id: episodeID)
     }
     func resume() {}
     func pause() {}
-    func close() { Self.openStreams -= 1; precondition(Self.openStreams >= 0) }
+    func close(discardCache: Bool = false) { if discardCache { Self.discarded.append(id) }; Self.openStreams -= 1; precondition(Self.openStreams >= 0) }
 }
 
 @main @MainActor enum PlayerSessionSelfTest {
@@ -210,8 +223,77 @@ enum RelatedWorks { static func nextSeason(_ works: [RelatedWork]) -> RelatedWor
         try await until("all media released") { MediaPreparer.shared.pins == 0 && ProgressivePlayback.openStreams == 0 }
         print("PASS missing queue advancement, disabling preloading and cancelled source request")
 
+        DramaAPI.shared.cancelledID = nil
+        try await verifyPreloadWindow(app: app)
         verifyLandscapeGestureRules()
         print("PASS landscape gesture rules, settings persistence and system status helpers")
+    }
+
+    private static func verifyPreloadWindow(app: AppModel) async throws {
+        let detail = DramaDetail(
+            drama: Drama(id: "window", title: "window", coverURL: "", summary: "", episodeCount: 8),
+            episodes: (1...8).map { Episode(id: "w\($0)", index: $0, title: "") })
+        let api = DramaAPI.shared
+        api.requests = []
+        ProgressivePlayback.filled = []
+        ProgressivePlayback.discarded = []
+        app.autoNext = true
+        app.preloadNext = true
+        app.preloadCount = 3
+        let session = PlayerSession(request: PlaybackRequest(detail: detail), app: app)
+        session.start()
+        session.surfaceDisplayChanged(true)
+        try await until("three future episodes fully cached") { ProgressivePlayback.filled.count == 4 }
+        precondition(api.requests == ["w1","w2","w3","w4"])
+        let queue = session.player as! AVQueuePlayer
+        precondition(queue.items().count == 2)
+        api.offline = true
+        queue.advanceToNextItem()
+        try await until("offline first handoff") { session.index == 1 && session.rendered && queue.items().count == 2 }
+        let bufferedThird = queue.items()[1]
+        session.holdForGesture()
+        session.load(index: 2, startAt: 0)
+        precondition(queue.currentItem === bufferedThird, "Swipe discarded the buffered next item")
+        try await until("offline manual swipe") { session.index == 2 && session.rendered && queue.items().count == 2 }
+        precondition(ProgressivePlayback.discarded == ["w1"])
+        session.load(index: 1, startAt: 0)
+        try await until("offline previous episode") { session.index == 1 && session.rendered }
+        session.suspend()
+        session.toggle()
+        session.load(index: 3, startAt: 0)
+        try await until("offline skip to last cached episode") { session.index == 3 && session.rendered }
+        precondition(api.requests.filter { ["w1","w2","w3","w4"].contains($0) }.count == 4)
+        session.stop()
+        precondition(ProgressivePlayback.openStreams == 0)
+        print("PASS three-episode window, offline queue, swiping, backtracking, no duplicate lookups, old episode released")
+
+        api.offline = false
+        api.requests = []
+        api.delayedID = "w2"
+        app.autoNext = false
+        app.preloadCount = 1
+        let manual = PlayerSession(request: PlaybackRequest(detail: detail), app: app)
+        manual.start()
+        manual.surfaceDisplayChanged(true)
+        try await until("preparing second episode") { api.requests.contains("w2") }
+        precondition((manual.player as! AVQueuePlayer).items().count == 1)
+        manual.load(index: 1, startAt: 0)
+        try await until("in-flight transfer") { manual.rendered && manual.index == 1 }
+        precondition(api.requests.filter { $0 == "w2" }.count == 1)
+        api.delayedID = nil
+        app.preloadCount = 5
+        manual.preferencesChanged()
+        try await until("expanded window") { api.requests.contains("w7") }
+        precondition(!api.requests.contains("w8"))
+        app.preloadCount = 1
+        manual.preferencesChanged()
+        try await until("shrunk window") { ProgressivePlayback.openStreams == 3 }
+        app.preloadNext = false
+        manual.preferencesChanged()
+        precondition(ProgressivePlayback.openStreams == 1)
+        manual.stop()
+        precondition(ProgressivePlayback.openStreams == 0)
+        print("PASS in-flight takeover, manual-only playback, live resizing and disabling preloads")
     }
 
     private static func verifyLandscapeGestureRules() {

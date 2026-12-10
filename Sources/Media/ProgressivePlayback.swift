@@ -95,7 +95,7 @@ final class ProgressivePlayback: NSObject, AVAssetResourceLoaderDelegate, @unche
     }
     func pause() { Task { await source.setPaused(true) } }
     func resume() { Task { await source.setPaused(false) } }
-    func close() {
+    func close(discardCache: Bool = false) {
         queue.async { [self] in
             guard !closed else { return }; closed = true
             for (request, task) in requests.values {
@@ -103,7 +103,7 @@ final class ProgressivePlayback: NSObject, AVAssetResourceLoaderDelegate, @unche
                 if !request.isFinished && !request.isCancelled { request.finishLoading(with: CancellationError()) }
             }
             requests.removeAll()
-            Task { await source.close() }
+            Task { await source.close(discardCache: discardCache) }
         }
     }
 }

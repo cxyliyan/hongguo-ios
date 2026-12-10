@@ -86,6 +86,7 @@ final class AppModel: ObservableObject {
     @Published var backgroundPlayback: Bool { didSet { UserDefaults.standard.set(backgroundPlayback, forKey: "backgroundPlayback") } }
     @Published var portraitHideStatusBar: Bool { didSet { UserDefaults.standard.set(portraitHideStatusBar, forKey: "portraitHideStatusBar") } }
     @Published var preloadNext: Bool { didSet { UserDefaults.standard.set(preloadNext, forKey: "preloadNext") } }
+    @Published var preloadCount: Int { didSet { UserDefaults.standard.set(preloadCount, forKey: "preloadCount") } }
     @Published var speed: Float { didSet { UserDefaults.standard.set(speed, forKey: "speed") } }
     @Published var playbackQuality: String {
         didSet {
@@ -149,7 +150,9 @@ final class AppModel: ObservableObject {
         automaticPictureInPicture = defaults.bool(forKey: "automaticPictureInPicture")
         backgroundPlayback = defaults.bool(forKey: "backgroundPlayback")
         portraitHideStatusBar = defaults.bool(forKey: "portraitHideStatusBar")
-        preloadNext = defaults.object(forKey: "preloadNext") as? Bool ?? false
+        preloadNext = defaults.object(forKey: "preloadNext") as? Bool ?? true
+        let count = defaults.integer(forKey: "preloadCount")
+        preloadCount = [1, 2, 3, 5].contains(count) ? count : 3
         let saved = defaults.float(forKey: "speed")
         speed = PlaybackSpeed.normalize(saved)
         playbackQuality = PlaybackQuality.normalize(defaults.string(forKey: "playbackQuality"))
