@@ -187,17 +187,16 @@ struct PlayerScreen: View {
     private func playbackStage(in geometry: GeometryProxy) -> some View {
         ZStack {
             if commentsVisible {
-                Color.clear.overlay {
-                    if session.rendered, !session.isPlaying, session.error == nil {
-                        RoundedPlayIcon(size: 50)
-                    }
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: landscape ? 2 : 1) { session.toggle() }
+                    .accessibilityElement().accessibilityAddTraits(.isButton)
+                    .accessibilityLabel(session.isPlaying ? "暂停播放" : "继续播放")
+                    .accessibilityAction { session.toggle() }
+                    .accessibilityIdentifier("player.commentVideo")
+                if session.rendered, !session.isPlaying, session.error == nil {
+                    pausedPlayControl(size: 50)
                 }
-                .contentShape(Rectangle())
-                .onTapGesture(count: landscape ? 2 : 1) { session.toggle() }
-                .accessibilityElement().accessibilityAddTraits(.isButton)
-                .accessibilityLabel(session.isPlaying ? "暂停播放" : "继续播放")
-                .accessibilityAction { session.toggle() }
-                .accessibilityIdentifier("player.commentVideo")
             } else {
                 playbackControls(in: geometry)
             }
@@ -269,9 +268,7 @@ struct PlayerScreen: View {
                 }
                 else if chromeHidden { EmptyView() }
                 else if !session.isPlaying && session.player != nil {
-                    RoundedPlayIcon(size: 64)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
+                    pausedPlayControl(size: 64)
                 }
                 Spacer(minLength: 10)
                 if let end = session.endMessage { chrome { Text(end).font(.caption).foregroundStyle(.white.opacity(0.82)).padding(.bottom, 10) } }
@@ -303,6 +300,20 @@ struct PlayerScreen: View {
             }
         }
         .animation(.easeOut(duration: 0.18), value: chromeHidden)
+    }
+
+    @ViewBuilder
+    private func pausedPlayControl(size: CGFloat) -> some View {
+        if landscape {
+            Button(action: session.toggle) {
+                RoundedPlayIcon(size: size).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("继续播放")
+            .accessibilityIdentifier("player.resume")
+        } else {
+            RoundedPlayIcon(size: size).allowsHitTesting(false).accessibilityHidden(true)
+        }
     }
 
     private func updatePlaybackBounds(_ size: CGSize) {

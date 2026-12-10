@@ -220,9 +220,16 @@ final class HongguoQATests: XCTestCase {
         XCTAssertTrue(light.waitForExistence(timeout: 8))
         point(0.5).doubleTap()
         XCTAssertTrue(picture(app, playing: false).waitForExistence(timeout: 4))
-        point(0.5).tap()
+        let resume = app.buttons["player.resume"]
+        XCTAssertTrue(resume.waitForExistence(timeout: 3))
+        resume.tap()
+        XCTAssertTrue(picture(app, playing: true).waitForExistence(timeout: 4), "one tap on the play icon resumes fullscreen playback")
+        point(0.25).doubleTap()
+        XCTAssertTrue(resume.waitForExistence(timeout: 4))
+        point(0.25).tap()
+        XCTAssertTrue(resume.waitForNonExistence(timeout: 3))
         XCTAssertTrue(picture(app, playing: false).exists)
-        point(0.5).tap()
+        point(0.25).tap()
         XCTAssertTrue(light.waitForExistence(timeout: 3))
         let sound = app.buttons["player.volume"]
         let lock = app.buttons["player.touchLock"]
@@ -260,7 +267,7 @@ final class HongguoQATests: XCTestCase {
         XCTAssertGreaterThan(volume.frame.midX, video.frame.midX)
         XCTAssertGreaterThan(volume.frame.height, volume.frame.width * 2)
         point(0.5).tap()
-        point(0.5).doubleTap()
+        point(0.25).doubleTap()
         XCTAssertTrue(picture(app, playing: true).waitForExistence(timeout: 4))
     }
 
