@@ -866,7 +866,44 @@ struct PlayerScreen: View {
 
     private var episodeSheet: some View {
         NavigationStack {
-            ScrollView { LazyVGrid(columns: [GridItem(.adaptive(minimum: 49), spacing: 10)], spacing: 12) { ForEach(Array(session.detail.episodes.enumerated()), id: \.element.id) { index, episode in Button { episodesVisible = false; if index != session.index { session.go(to: index) } else if session.error != nil { session.retry() } } label: { Text("\(episode.index)").font(.subheadline.weight(.semibold)).frame(maxWidth: .infinity).frame(height: 48).background(index == session.index ? Color(hex: 0xC94426) : Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 11)) }.buttonStyle(.plain) } }.padding(20) }.background(Color(hex: 0x171719)).navigationTitle("全部 \(session.detail.episodes.count) 集").navigationBarTitleDisplayMode(.inline).toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { episodesVisible = false } } }
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 49), spacing: 10)], spacing: 12) {
+                        ForEach(Array(session.detail.episodes.enumerated()), id: \.element.id) { index, episode in
+                            Button {
+                                episodesVisible = false
+                                if index != session.index {
+                                    session.go(to: index)
+                                } else if session.error != nil {
+                                    session.retry()
+                                }
+                            } label: {
+                                Text("\(episode.index)")
+                                    .font(.subheadline.weight(.semibold))
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 48)
+                                    .background(index == session.index ? Color(hex: 0xC94426) : Color.white.opacity(0.08),
+                                                in: RoundedRectangle(cornerRadius: 11))
+                            }
+                            .buttonStyle(.plain)
+                            .id(episode.id)
+                        }
+                    }
+                    .padding(20)
+                }
+                .task {
+                    // Let the sheet lay out the adaptive columns before resolving a distant episode.
+                    await Task.yield()
+                    guard !Task.isCancelled else { return }
+                    proxy.scrollTo(session.episode.id, anchor: .center)
+                }
+            }
+            .background(Color(hex: 0x171719))
+            .navigationTitle("全部 \(session.detail.episodes.count) 集")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("完成") { episodesVisible = false } }
+            }
         }.presentationDetents([.medium, .large]).presentationDragIndicator(.visible).preferredColorScheme(.dark)
     }
 
