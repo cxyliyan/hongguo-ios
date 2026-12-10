@@ -421,7 +421,11 @@ import JavaScriptCore
                                       directFlow: GuessFeed.directFlow) { request in
             directRotation.append(request); return directRotation.count == 1 ? ["code": 110] : infinite
         }
-        let described = directRotation.map { $0.url!.path + " off=" + ($0.url!.query ?? "").split(separator: "&").first { $0.hasPrefix("offset=") }.map(String.init)! + " host=" + $0.url!.host! }
+        let described = directRotation.compactMap { request -> String? in
+            guard let url = request.url else { return nil }
+            let offset = (url.query ?? "").split(separator: "&").first { $0.hasPrefix("offset=") }
+            return "\(url.path) off=\(offset ?? "missing") host=\(url.host ?? "missing")"
+        }
         precondition(directRotation.count == 2 && directRotation[0].url!.absoluteString.contains(GuessFeed.cellPath + "?")
                      && directRotation[1].url!.absoluteString.contains(GuessFeed.entryPath + "?")
                      && value(URLComponents(url: directRotation[1].url!, resolvingAgainstBaseURL: false)!.queryItems!, "offset") == "0",
