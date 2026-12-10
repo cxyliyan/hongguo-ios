@@ -59,9 +59,39 @@ struct AccountRulesSelfTest {
         try check(records.map(\.id) == ["702","701"] && records[1].episodeID == "801" && records[1].episodeIndex == 3 && records[1].position == 5, "read-history-newest-per-work")
         try check(records[0].updatedAt.timeIntervalSince1970 == 1700000001 && records[0].drama.title == "剧集", "read-history-seconds-and-fallback-title")
         try check((try? AccountRules.readHistory([:])) == nil, "read-history-format-rejected")
+        let suite = "account-rules-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        try check(AccountRules.uploadsEnabled(in: defaults), "upload-defaults-to-on")
+        defaults.set(false, forKey: "account.progressUploadsEnabled")
+        try check(!AccountRules.uploadsEnabled(in: defaults), "explicit-opt-out-survives-upgrade")
+        let episodes = [Episode(id: "801", index: 1, title: ""), Episode(id: "802", index: 2, title: "")]
+        let end: [String: Any] = ["book_id": "701", "item_id": "801", "vid_index": 1,
+                                  "current_play_time": 90000, "current_total_time": 90000, "read_timestamp_ms": 1700000000123]
+        let completed = try AccountRules.progressList(["data": ["video_data": [end]]])
+        try check(completed.first?.completed == true && completed.first?.position == 0 &&
+                  completed.first?.resumeIndex(in: episodes) == 1, "completed-cloud-episode-continues-next")
+        let finale = try AccountRules.readHistory(["data_list": [["book_id_str":"701", "vid":"802", "vid_index":2,
+                                "progress_rate":"1.0", "current_play_position":90000, "last_watch_time":1700000001]]])
+        try check(finale.first?.completed == true && finale.first?.position == 0 &&
+                  finale.first?.resumeIndex(in: episodes) == 1, "completed-cloud-finale-replays")
+        var partial = end
+        partial["current_total_time"] = nil
+        let incomplete = try AccountRules.progressList(["video_data": [partial]])
+        try check(AccountRules.mergingHistory(incomplete + completed).first?.completed == true, "equal-time-merge-keeps-completion")
+        partial["current_play_time"] = 4250
+        partial["read_timestamp_ms"] = 1700000000124
+        let rewind = try AccountRules.progressList(["video_data": [partial]])
+        let newest = AccountRules.mergingHistory(completed + rewind).first
+        try check(newest?.position == 4.25 && newest?.completed == false && newest?.resumeIndex(in: episodes) == 0, "newer-rewatch-wins")
+        try check(AccountRules.newerCloudProgress(rewind, dramaID: "701", observedAtMS: 1700000000123), "discard-stale-offline-upload")
+        try check(!AccountRules.newerCloudProgress(rewind, dramaID: "701", observedAtMS: 1700000000124), "equal-time-is-not-newer")
+        try check(!AccountRules.newerCloudProgress(rewind, dramaID: "702", observedAtMS: 1), "independent-drama")
+        partial["current_play_time"] = "1e99"
+        try check((try? AccountRules.progressList(["video_data": [partial]])) == nil, "malformed-position-rejected")
         let accountStats = AccountRules.stats(["data":["follow_user_num":1,"fans_num":2,"recv_digg_num":3]])
         try check(accountStats.follows == 1 && accountStats.fans == 2 && accountStats.likes == 3, "stats-parsed")
         try check(AccountRules.stats(["data":[:]]).follows == nil, "stats-missing")
-        print("PASS account identity, website authentication, cookie scope, avatar URLs and names: 34 cases")
+        print("PASS account identity, login, metadata, automatic upload preferences, cross-device resume and stale uploads")
     }
 }

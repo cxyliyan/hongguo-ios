@@ -190,6 +190,13 @@ final class AppModel: ObservableObject {
             ?? library.favorites.first { $0.id == id }
     }
 
+    /// A poster may have been rendered before another device's latest position arrived.
+    func latestProgress(for id: String, fallback: LibraryEntry?) -> LibraryEntry? {
+        guard let current = progress(for: id) else { return fallback }
+        guard let fallback, fallback.updatedAt > current.updatedAt else { return current }
+        return fallback
+    }
+
     /// Unified favorite state: guest uses device storage; signed-in merges cloud and pre-login device favorites.
     func isFavorite(_ drama: Drama) -> Bool {
         let account = AccountService.shared
@@ -250,17 +257,24 @@ final class AppModel: ObservableObject {
         playback = PlaybackRequest(detail: detail, index: bounded, position: savedPosition, recordsLocalHistory: recordsLocalHistory ?? (resume == nil))
     }
 
-    func play(_ drama: Drama, resume: LibraryEntry? = nil) {
+    func play(_ drama: Drama, resume: LibraryEntry? = nil, localOnly: Bool = false) {
         openTask?.cancel()
         let owner = AccountService.shared.historyOwner
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(600))
+        if owner != nil && !localOnly { AccountService.shared.requestSync([.history]) }
         openingDramaID = drama.id
         openTask = Task { [weak self] in
             do {
                 let detail = try await DramaAPI.shared.detail(drama: drama)
+                if owner != nil && !localOnly && resume != nil {
+                    try await AccountService.shared.waitForHistory(until: deadline)
+                }
                 try Task.checkCancellation()
                 guard let self else { return }
                 self.openingDramaID = nil
-                if AccountService.shared.historyOwner == owner { self.play(detail, resume: resume, recordsLocalHistory: true) }
+                guard AccountService.shared.historyOwner == owner else { return }
+                let latest = localOnly ? resume : self.latestProgress(for: drama.id, fallback: resume)
+                self.play(detail, resume: latest, recordsLocalHistory: true)
             } catch is CancellationError { }
             catch { self?.openingDramaID = nil; self?.openError = friendlyError(error) }
         }

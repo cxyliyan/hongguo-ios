@@ -96,13 +96,14 @@ private struct LibraryGrid: View {
         }
         .onChange(of: entries.isEmpty) { empty in if empty { editing = false } }
         .task(id: "\(favorites)-\(owner ?? "")") {
-            if favorites, owner != nil { await account.backfillPlaceholderFavoritesIfNeeded() }
+            guard owner != nil else { return }
+            account.requestSync(favorites ? [.favorites, .history] : [.history])
         }
     }
 
     private func libraryCell(_ entry: LibraryEntry) -> some View {
         let busy = favorites && model.isFavoriteBusy(entry.drama)
-        return Button { model.play(entry.drama, resume: entry.episodeID.isEmpty ? nil : entry) } label: {
+        return Button { model.play(entry.drama, resume: entry.episodeID.isEmpty ? nil : entry, localOnly: owner == nil && !favorites) } label: {
             LibraryPosterCell(drama: entry.drama, subtitle: entry.progressLabel).contentShape(Rectangle())
         }
         .buttonStyle(.plain)

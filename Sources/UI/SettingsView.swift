@@ -521,7 +521,7 @@ struct PlaybackSettingsView: View {
     }
 }
 
-/// 账号设置：账号状态概览、同步此后观看进度开关、进度上报状态与手动刷新、登录/导入与退出管理。
+/// 账号设置：账号状态概览、自动上传观看进度开关、观看进度与手动刷新、登录/导入与退出管理。
 struct AccountSettingsView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var library: LibraryStore
@@ -567,31 +567,21 @@ struct AccountSettingsView: View {
     }
 
     private var syncToggleFooter: String {
-        if account.authenticated {
-            return account.progressUploadsEnabled
-                ? "已开启：此后实际播放的剧集与进度将自动同步至红果账号。"
-                : "默认关闭：开启后仅同步此后实际播放的进度，不上传本机旧记录。"
-        }
-        if account.hasCredentials {
-            return "重新验证并连接云账号后，可管理观看进度同步。"
-        }
-        return "登录红果账号后可开启，开启后不会上传本机旧记录。"
+        if !account.authenticated { return "登录后默认同步新观看的内容，未登录时的历史不会上传。" }
+        return account.progressUploadsEnabled
+            ? "仅上传登录后实际观看的进度。关闭后会清除待上传记录。"
+            : "观看进度仅保存在本机，仍会读取其他设备的记录。"
     }
 
     private var uploadStatusSubtitle: String {
-        if !account.authenticated {
-            return "未连接云账号，播放进度仅保存在当前设备"
-        }
+        guard account.authenticated, account.progressUploadsEnabled else { return "观看进度仅保存在本机" }
         if account.pendingProgressCount > 0 {
-            return "还有 \(account.pendingProgressCount) 条观看进度待确认上报"
+            return "还有 \(account.pendingProgressCount) 条观看进度待同步"
         }
-        if let lastSyncAt = account.lastSyncAt {
-            return "最近云端同步：\(Self.formatSyncTime(lastSyncAt))"
+        if let date = account.lastProgressUploadAt {
+            return "最近上传于 \(Self.formatSyncTime(date))"
         }
-        if account.progressUploadsEnabled {
-            return "等待新的播放记录触发自动上报"
-        }
-        return "已暂停上报，本机观看记录不受影响"
+        return "播放后自动上传"
     }
 
     var body: some View {
@@ -679,13 +669,13 @@ struct AccountSettingsView: View {
             }
 
             Section {
-                Toggle("同步此后观看进度", isOn: $account.progressUploadsEnabled)
+                Toggle("自动上传观看进度", isOn: $account.progressUploadsEnabled)
                     .disabled(!account.authenticated || account.busy)
                     .accessibilityIdentifier("settings.account.sync")
 
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("进度上报状态")
+                        Text("观看进度")
                             .font(.body)
                         Text(uploadStatusSubtitle)
                             .font(.caption)
@@ -693,15 +683,15 @@ struct AccountSettingsView: View {
                     }
                     Spacer(minLength: 8)
                     if account.authenticated && account.progressUploadsEnabled && account.pendingProgressCount > 0 && !account.busy {
-                        Button("立即上报") {
-                            account.flushPendingUploads()
+                        Button("立即上传") {
+                            account.flushPendingUploads(manual: true)
                         }
                         .font(.caption.weight(.semibold))
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                         .accessibilityIdentifier("settings.account.flush")
                     } else {
-                        Text(account.authenticated ? (account.progressUploadsEnabled ? "自动上报" : "已关闭") : "仅本机")
+                        Text(account.authenticated ? (account.progressUploadsEnabled ? "自动上传" : "已关闭") : "仅本机")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(account.authenticated && account.progressUploadsEnabled ? Color.green : .secondary)
                     }
@@ -721,7 +711,7 @@ struct AccountSettingsView: View {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text((!account.authenticated && account.hasCredentials) ? "重新验证并刷新账号" : "刷新账号数据")
-                            Text(account.busy ? "正在与红果云端同步数据…" : (account.authenticated ? "更新观看历史、收藏、点赞和预约" : (account.hasCredentials ? "恢复网络后可重新验证并刷新数据" : "登录红果账号后可手动刷新")))
+                            Text(account.busy ? "正在与红果云端同步数据…" : (account.authenticated ? "更新观看历史、收藏、点赞和预约" : (account.hasCredentials ? "恢复网络后可重新验证并刷新数据" : "登录后自动同步账号数据")))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -774,7 +764,7 @@ struct AccountSettingsView: View {
             } header: {
                 Text("账号管理")
             } footer: {
-                Text("观看历史与收藏会在登录后自动合并展示。开启同步后，只上传此后的观看进度。账号凭据经加密保存在本机，退出不会删除未登录时的记录。")
+                Text("账号凭据加密保存在本机。退出账号后，未登录时的记录会保留。")
             }
         }
         .scrollContentBackground(.hidden)

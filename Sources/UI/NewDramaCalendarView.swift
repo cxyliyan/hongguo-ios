@@ -71,7 +71,7 @@ struct NewDramaCalendarView: View {
         }
         .task(id: "\(tab.rawValue)-\(genre)") {
             if tab == .upcoming {
-                if account.authenticated && !account.busy { await account.refresh() }
+                account.requestSync([.reservations])
             } else {
                 loadRecent(reset: true)
             }

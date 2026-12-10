@@ -58,7 +58,7 @@ struct MyView: View {
             : (account.hasCredentials && !account.nickname.isEmpty ? account.nickname : "登录红果账号")
         let subtitle: String = {
             if signedIn {
-                return account.progressUploadsEnabled ? "账号已连接 · 进度同步已开" : "账号已连接 · 收藏与历史已同步"
+                return account.progressUploadsEnabled ? "账号已连接 · 进度同步已开" : "账号已连接 · 进度上传已关闭"
             }
             if account.hasCredentials { return account.state }
             return "登录后同步收藏、历史与预约"

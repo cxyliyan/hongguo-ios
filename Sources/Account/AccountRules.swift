@@ -97,11 +97,13 @@ enum AccountRules {
             let latest = entry.updatedAt > old.updatedAt ? entry : old
             let other = entry.updatedAt > old.updatedAt ? old : entry
             let drama = mergingMetadata(other.drama, update: latest.drama)
+            // One list may report the end position while the other also supplies the duration.
             let sameObservation = !latest.episodeID.isEmpty && latest.episodeID == other.episodeID &&
-                latest.updatedAt == other.updatedAt && latest.position == other.position
+                latest.updatedAt == other.updatedAt
+            let completed = latest.completed || (sameObservation && other.completed)
             byID[entry.id] = LibraryEntry(drama: drama, episodeID: latest.episodeID, episodeIndex: latest.episodeIndex,
-                                         position: latest.position, updatedAt: latest.updatedAt,
-                                         completed: latest.completed || (sameObservation && other.completed))
+                                         position: completed ? 0 : latest.position, updatedAt: latest.updatedAt,
+                                         completed: completed)
         }
         return Array(order.compactMap { byID[$0] }.sorted { $0.updatedAt > $1.updatedAt }.prefix(limit))
     }
@@ -154,25 +156,52 @@ enum AccountRules {
         return rows.sorted { $0.at > $1.at }.map(\.drama)
     }
 
-    /// Watch records, newest per work. Upstream reference: jackotom/hongguo-drama 5.6 account-session.js parseHistory.
+    static func uploadsEnabled(in defaults: UserDefaults) -> Bool {
+        defaults.object(forKey: "account.progressUploadsEnabled") as? Bool ?? true
+    }
+
+    /// Both endpoints use milliseconds for playback, but timestamps can be seconds or milliseconds.
+    /// Keep zero progress distinct from a completed episode and only trust explicit completion evidence.
+    static func historyEntry(_ row: [String: Any], progressList: Bool) -> LibraryEntry? {
+        func first(_ keys: String...) -> String {
+            keys.map { ProtocolJSON.text(row[$0]) }.first { !$0.isEmpty } ?? ""
+        }
+        func number(_ keys: [String]) -> Double? {
+            keys.compactMap { Double(ProtocolJSON.text(row[$0])) }.first { $0.isFinite && $0 >= 0 }
+        }
+        let seriesKeys = progressList ? ["series_id", "book_id_str", "book_id"] : ["book_id_str", "book_id", "series_id"]
+        guard !ProtocolJSON.bool(row["is_delete"]),
+              let id = seriesKeys.compactMap({ ProtocolJSON.identifier(row[$0]) }).first,
+              let episode = ProtocolJSON.identifier(row["vid"]) ?? ProtocolJSON.identifier(row["item_id"]) else { return nil }
+        var stamp = [number(["read_timestamp_ms"]), number(["last_watch_time"])].compactMap { $0 }.first { $0 > 0 } ?? 0
+        if stamp > 1e10 { stamp /= 1000 }
+        let ms = number(progressList ? ["current_play_time", "current_play_position"] : ["current_play_position", "current_play_time"]) ?? 0
+        let total = number(["current_total_time"]) ?? 0
+        guard stamp < 1e10, ms < 1e13, total < 1e13 else { return nil }
+        let finished = total > 0 ? ms >= total : number(["progress_rate"]) == 1
+        let title = first("series_title", "book_name")
+        let drama = Drama(id: id, title: title.isEmpty ? "剧集" : title,
+                          coverURL: first("series_cover_url", "thumb_url", "cover").replacingOccurrences(of: "\\/", with: "/"),
+                          summary: "", episodeCount: [row["episode_cnt"], row["episode_count"]].map { ProtocolJSON.integer($0) }.first { $0 > 0 } ?? 0)
+        return LibraryEntry(drama: drama, episodeID: episode, episodeIndex: max(1, ProtocolJSON.integer(row["vid_index"])),
+                            position: finished ? 0 : ms / 1000, updatedAt: Date(timeIntervalSince1970: stamp), completed: finished)
+    }
+
+    static func progressList(_ raw: [String: Any]) throws -> [LibraryEntry] {
+        let data = ProtocolJSON.dictionary(raw["data"])
+        guard let rows = (raw["video_data"] ?? data["video_data"]) as? [[String:Any]] else { throw HGError.message("账户历史数据格式发生变化") }
+        let entries = rows.compactMap { historyEntry($0, progressList: true) }
+        guard rows.isEmpty || !entries.isEmpty else { throw HGError.message("账户历史条目格式发生变化") }
+        return mergingHistory(entries, limit: 50)
+    }
+
     static func readHistory(_ raw: [String: Any]) throws -> [LibraryEntry] {
         guard let rows = (ProtocolJSON.dictionary(raw["data"])["data_list"] ?? raw["data_list"]) as? [Any] else { throw HGError.message("账户观看记录格式发生变化") }
-        var newest = [String: LibraryEntry]()
-        for value in rows {
-            let row = ProtocolJSON.dictionary(value)
-            func first(_ values: Any?...) -> String { values.map { ProtocolJSON.text($0) }.first { !$0.isEmpty } ?? "" }
-            let id = first(row["book_id_str"], row["book_id"], row["series_id"]), episode = first(row["vid"], row["item_id"])
-            guard !ProtocolJSON.bool(row["is_delete"]), ProtocolJSON.identifier(id) != nil, ProtocolJSON.identifier(episode) != nil else { continue }
-            var stamp = Double(first(row["read_timestamp_ms"], row["last_watch_time"])) ?? 0
-            if stamp > 1e10 { stamp /= 1000 }
-            let title = first(row["series_title"], row["book_name"]), position = max(0, Double(first(row["current_play_position"], row["current_play_time"])) ?? 0) / 1000
-            let drama = Drama(id: id, title: title.isEmpty ? "剧集" : title, coverURL: first(row["series_cover_url"], row["thumb_url"], row["cover"]).replacingOccurrences(of: "\\/", with: "/"),
-                              summary: "", episodeCount: max(0, [row["episode_cnt"], row["episode_count"]].map { ProtocolJSON.integer($0) }.first { $0 > 0 } ?? 0))
-            let entry = LibraryEntry(drama: drama, episodeID: episode, episodeIndex: max(1, ProtocolJSON.integer(row["vid_index"])), position: position, updatedAt: Date(timeIntervalSince1970: stamp))
-            if let current = newest[id], current.updatedAt >= entry.updatedAt { continue }
-            newest[id] = entry
-        }
-        return Array(newest.values.sorted { $0.updatedAt > $1.updatedAt }.prefix(50))
+        return mergingHistory(rows.compactMap { historyEntry(ProtocolJSON.dictionary($0), progressList: false) }, limit: 50)
+    }
+
+    static func newerCloudProgress(_ history: [LibraryEntry], dramaID: String, observedAtMS: Int64) -> Bool {
+        history.contains { $0.id == dramaID && ($0.updatedAt.timeIntervalSince1970 * 1000).rounded() > Double(observedAtMS) }
     }
 
     /// Protocol reference: charlie901208/HGTV AccountParser.profile.

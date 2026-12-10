@@ -29,9 +29,15 @@ struct AVAudioSession {
 }
 @MainActor final class AccountService {
     static let shared = AccountService()
-    let playbackToken = UUID()
-    var historyOwner: String? { nil }
-    func observePlayback(drama: Drama, episode: Episode, position: Double, duration: Double, token: UUID, force: Bool) {}
+    var playbackToken = UUID()
+    var historyOwner: String?
+    var progressUploadsEnabled = true
+    var observations: [(episode: String, position: Double, duration: Double, force: Bool)] = []
+    func flushPendingUploads() {}
+    func observePlayback(drama: Drama, episode: Episode, position: Double, duration: Double, token: UUID, force: Bool) {
+        precondition(token == playbackToken && historyOwner != nil && progressUploadsEnabled)
+        observations.append((episode.id, position, duration, force))
+    }
 }
 enum Haptics { static func holdSpeedBegan() {} }
 func friendlyError(_ error: Error) -> String { error.localizedDescription }
@@ -225,8 +231,62 @@ enum RelatedWorks { static func nextSeason(_ works: [RelatedWork]) -> RelatedWor
 
         DramaAPI.shared.cancelledID = nil
         try await verifyPreloadWindow(app: app)
+        try await verifyProgressUploads(app: app)
         verifyLandscapeGestureRules()
         print("PASS landscape gesture rules, settings persistence and system status helpers")
+    }
+
+    private static func verifyProgressUploads(app: AppModel) async throws {
+        let account = AccountService.shared
+        precondition(account.observations.isEmpty, "guest playback leaked into the upload queue")
+        account.historyOwner = "account-a"
+        app.autoNext = false
+        app.preloadNext = true
+        let detail = DramaDetail(drama: Drama(id: "701", title: "test", coverURL: "", summary: "", episodeCount: 2),
+                                 episodes: [Episode(id: "801", index: 1, title: ""), Episode(id: "802", index: 2, title: "")])
+        let session = PlayerSession(request: PlaybackRequest(detail: detail), app: app)
+        session.start()
+        session.surfaceDisplayChanged(true)
+        try await until("first displayed episode") { session.rendered && session.duration > 0 && session.position > 0.1 }
+        session.pause()
+        try await until("pause recorded") { account.observations.last?.force == true }
+        precondition(account.observations.allSatisfy { $0.episode == "801" }, "preload should not upload")
+        session.setSeeking(true)
+        session.previewPosition = 4.25
+        session.setSeeking(false)
+        try await until("precise paused seek") {
+            guard let last = account.observations.last else { return false }
+            return last.force && abs(last.position - 4.25) < 0.05
+        }
+        let count = account.observations.count
+        session.flushPlaybackProgress()
+        precondition(account.observations.count == count, "stale pause overwrote a newer observation")
+        account.progressUploadsEnabled = false
+        session.setSeeking(true)
+        session.previewPosition = 1.75
+        session.setSeeking(false)
+        try await until("opted-out seek saved locally") {
+            abs((app.library.historyStore(for: "account-a").progress(for: "701")?.position ?? 0) - 1.75) < 0.05
+        }
+        account.progressUploadsEnabled = true
+        account.playbackToken = UUID()
+        account.historyOwner = "account-b"
+        session.stop()
+        precondition(account.observations.count == count, "old player uploaded to another account")
+        let next = PlayerSession(request: PlaybackRequest(detail: detail, position: 4.25), app: app)
+        next.start()
+        next.surfaceDisplayChanged(true)
+        try await until("new account resume") { next.rendered && next.position > 4.25 && next.duration > 0 }
+        precondition((app.library.historyStore(for: "account-b").progress(for: "701")?.position ?? 0) >= 4.24)
+        precondition(account.observations.dropFirst(count).allSatisfy { $0.position >= 4.24 }, "resume uploaded zero before seek")
+        await next.player?.seek(to: CMTime(seconds: 8.5, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        try await until("completed episode upload") {
+            guard let last = account.observations.last else { return false }
+            return last.force && last.duration > 0 && last.position == last.duration
+        }
+        next.stop()
+        account.historyOwner = nil
+        print("PASS guest isolation, pause, exact seek, disabled uploads, stale player, account switch and completion")
     }
 
     private static func verifyPreloadWindow(app: AppModel) async throws {

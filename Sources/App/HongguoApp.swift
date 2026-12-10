@@ -31,7 +31,28 @@ struct RootView: View {
         .onChange(of: systemScheme) { _ in model.refreshSystemAppearance() }
         .onChange(of: scenePhase) { phase in
             if phase != .active { library.flush() }
-            else { model.startAppearanceTracking(); AccountService.shared.resumePendingUploads() }
+            else {
+                model.startAppearanceTracking()
+                let account = AccountService.shared
+                account.resumePendingUploads()
+                account.requestSync()
+                if account.hasCredentials && !account.authenticated && !account.busy {
+                    Task { await account.verify() }
+                }
+            }
+        }
+        .task(id: scenePhase) {
+            guard scenePhase == .active else { return }
+            let account = AccountService.shared
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(10)) } catch { return }
+                guard model.playback == nil, account.authenticated else { continue }
+                account.requestSync([.history], minimumAge: 8)
+                account.requestSync([.favorites, .likes, .reservations], minimumAge: 28)
+            }
+        }
+        .onChange(of: model.playback?.id) { id in
+            if id == nil && scenePhase == .active { AccountService.shared.requestSync([.history]) }
         }
         .modifier(LaunchUpdatePrompt(deferred: updatePromptDeferred))
         .task { if AccountService.shared.hasCredentials { await AccountService.shared.verify() } }
@@ -60,6 +81,10 @@ private struct RootTabView: View {
             stack { DiscoverView() }.tabItem { Label("发现", systemImage: "safari") }.tag(1)
             stack { LibraryView() }.tabItem { Label("片单", systemImage: "rectangle.stack") }.tag(2)
             stack { MyView() }.tabItem { Label("我的", systemImage: "person.crop.circle") }.tag(3)
+        }
+        .onChange(of: selection.index) { tab in
+            if tab == 0 { AccountService.shared.requestSync([.history]) }
+            if tab == 2 || tab == 3 { AccountService.shared.requestSync() }
         }
         .tint(model.appearance.accent)
         .toolbarBackground(model.appearance.background, for: .tabBar)

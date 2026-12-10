@@ -128,7 +128,9 @@ struct PlayerScreen: View {
                     surface.setVideoLayerAttached(true)
                     return
                 }
-                guard phase == .background, !surface.pipActive, !surface.pipStarting else { return }
+                guard phase == .background else { return }
+                session.flushPlaybackProgress()
+                guard !surface.pipActive, !surface.pipStarting else { return }
                 if model.backgroundPlayback {
                     // Keep audio playing in background by detaching the video layer while offscreen.
                     surface.setVideoLayerAttached(false)

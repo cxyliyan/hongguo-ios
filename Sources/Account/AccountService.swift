@@ -5,7 +5,7 @@ import Combine
 import CryptoKit
 import Security
 
-struct CloudReservation: Identifiable, Codable {
+struct CloudReservation: Identifiable, Codable, Equatable {
     var id: String { drama.id }
     let drama: Drama
     let online: Bool
@@ -137,16 +137,34 @@ final class AccountService: ObservableObject {
     @Published private(set) var pendingFavorites = Set<String>()
     @Published private(set) var favoriteBusyIDs = Set<String>()
     @Published private(set) var pendingProgressCount = 0
-    @Published private(set) var lastSyncAt: Date?
-    @Published var progressUploadsEnabled = UserDefaults.standard.bool(forKey: "account.progressUploadsEnabled") {
+    @Published private(set) var lastProgressUploadAt: Date?
+    @Published var progressUploadsEnabled = AccountRules.uploadsEnabled(in: .standard) {
         didSet {
             UserDefaults.standard.set(progressUploadsEnabled, forKey: "account.progressUploadsEnabled")
-            if !progressUploadsEnabled { cancelUploads(); pendingProgress = [:]; try? persist() }
+            if !progressUploadsEnabled { cancelUploads(); refusedUploads.removeAll(); pendingProgress = [:]; try? persist() }
         }
     }
     private var credentials: AccountCredentials?
     private(set) var profileID = ""
-    private var generation = UUID()
+    private var generation = UUID() {
+        didSet {
+            cancelAutomaticReads()
+            lastRead.removeAll()
+            refusedUploads.removeAll()
+            verifyingHistory = false
+            lastProgressUploadAt = nil
+            lastUpload = .distantPast
+        }
+    }
+    enum ListKind: String, CaseIterable {
+        case history = "账户历史", favorites = "收藏", reservations = "账户预约", likes = "账户点赞"
+    }
+    private var automaticReads: [ListKind: Task<Void, Never>] = [:]
+    private var lastRead: [ListKind: Date] = [:]
+    private var retryUpload: Task<Void, Never>?
+    private var retryDelay = 5
+    private var refusedUploads = Set<String>()
+    private var verifyingHistory = false
     private var favoriteOptimistic = [String: (drama: Drama, add: Bool)]()
     private var pendingProgress = [String:CloudProgressUpload]() {
         didSet { pendingProgressCount = pendingProgress.count }
@@ -180,12 +198,9 @@ final class AccountService: ObservableObject {
         return "未登录"
     }
     func clearMessage() { message = nil }
-    func flushPendingUploads() { scheduleUploads(force: true) }
-
-    /// Automatically refreshes when cached cloud favorites contain placeholder titles or missing posters.
-    func backfillPlaceholderFavoritesIfNeeded() async {
-        guard authenticated, !busy, favorites.contains(where: AccountRules.needsMetadata) else { return }
-        await refresh()
+    func flushPendingUploads(manual: Bool = false) {
+        if manual { refusedUploads.removeAll() }
+        scheduleUploads(force: true)
     }
 
     func importCookie(_ cookie: String, source: String = "WEBSITE", deviceID: String = "", installID: String = "") async {
@@ -201,14 +216,14 @@ final class AccountService: ObservableObject {
         AccountTransport.shared.cancelAndReset()
         cancelUploads(); pendingProgress = [:]
         generation = UUID(); authenticated = false
-        profileID = ""; nickname = ""; avatarURL = ""; favorites = []; history = []; reservations = []; likes = []; stats = nil; pendingFavorites = []; favoriteBusyIDs = []; favoriteOptimistic = [:]; lastSyncAt = nil
+        profileID = ""; nickname = ""; avatarURL = ""; favorites = []; history = []; reservations = []; likes = []; stats = nil; pendingFavorites = []; favoriteBusyIDs = []; favoriteOptimistic = [:]
         credentials = AccountCredentials(cookie: cookie, source: source, deviceID: deviceID, installID: installID)
         await verify()
     }
 
     func verify() async {
         guard var candidate = credentials, !busy else { return }
-        cancelUploads(); authenticated = false
+        cancelAutomaticReads(); cancelUploads(); authenticated = false
         let ticket = generation
         busy = true; message = nil; state = "正在验证账号"
         var websiteVerified = false
@@ -252,7 +267,6 @@ final class AccountService: ObservableObject {
             credentials = candidate
             try persist()
             authenticated = true; state = "云账号已连接"
-            scheduleUploads(force: false)
             busy = false
             await refresh()
         } catch {
@@ -271,55 +285,105 @@ final class AccountService: ObservableObject {
         AccountTransport.shared.cancelAndReset()
         generation = UUID(); credentials = nil; profileID = ""; nickname = ""; avatarURL = ""
         authenticated = false; busy = false; state = "未登录"
-        favorites = []; history = []; reservations = []; likes = []; stats = nil; listErrors = []; pendingFavorites = []; favoriteBusyIDs = []; favoriteOptimistic = [:]; lastSyncAt = nil
+        favorites = []; history = []; reservations = []; likes = []; stats = nil; listErrors = []; pendingFavorites = []; favoriteBusyIDs = []; favoriteOptimistic = [:]
         do { try AccountVault.clear(); message = nil } catch { message = "账号已退出，但本机加密缓存清理失败，请重试退出。" }
+    }
+
+    private func cancelAutomaticReads() {
+        for task in automaticReads.values { task.cancel() }
+        automaticReads.removeAll()
+    }
+
+    /// Silent, coalesced reads. They never block a favorite/reservation write or clear its feedback.
+    func requestSync(_ kinds: [ListKind] = ListKind.allCases, minimumAge: TimeInterval = 2) {
+        guard authenticated, !busy, let candidate = credentials else { return }
+        let ticket = generation
+        for kind in kinds {
+            guard automaticReads[kind] == nil,
+                  Date().timeIntervalSince(lastRead[kind] ?? .distantPast) >= minimumAge,
+                  kind != .favorites || favoriteBusyIDs.isEmpty else { continue }
+            lastRead[kind] = Date()
+            automaticReads[kind] = Task { [weak self] in
+                guard let self, ticket == self.generation, !Task.isCancelled else { return }
+                defer {
+                    if ticket == self.generation && !Task.isCancelled { self.automaticReads[kind] = nil }
+                }
+                do {
+                    let changed = try await self.readList(kind, candidate: candidate, ticket: ticket)
+                    if !self.listErrors.isEmpty { self.listErrors.removeAll { $0.hasPrefix(kind.rawValue + "：") } }
+                    if changed { try? self.persist() }
+                } catch {
+                    guard ticket == self.generation, !Task.isCancelled else { return }
+                    // Keep the last usable snapshot on a transient network failure.
+                    _ = self.handleExpired(error)
+                }
+            }
+        }
+    }
+
+    /// Give an already running history read a short head start on a direct resume.
+    /// The deadline includes the time spent requesting the episode list.
+    func waitForHistory(until deadline: ContinuousClock.Instant) async throws {
+        while (verifyingHistory || automaticReads[.history] != nil) && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+    }
+
+    private func readList(_ kind: ListKind, candidate: AccountCredentials, ticket: UUID) async throws -> Bool {
+        func validate() throws {
+            guard !Task.isCancelled, ticket == generation, authenticated else { throw CancellationError() }
+        }
+        try validate()
+        switch kind {
+        case .history:
+            let result = try await fetchHistory(candidate)
+            try validate()
+            guard history != result else { return false }
+            history = result
+        case .favorites:
+            let result = try await fetchFavorites(candidate)
+            try validate()
+            let merged = mergingOptimisticFavorites(result)
+            if !pendingFavorites.isEmpty { pendingFavorites.formIntersection(favoriteBusyIDs) }
+            guard favorites != merged else { return false }
+            favorites = merged
+        case .reservations:
+            let online = try await fetchReservations(candidate, online: true)
+            try validate()
+            let upcoming = try await fetchReservations(candidate, online: false)
+            try validate()
+            let result = online + upcoming
+            guard reservations != result else { return false }
+            reservations = result
+        case .likes:
+            let result = try await fetchLikes(candidate)
+            try validate()
+            guard likes != result else { return false }
+            likes = result
+        }
+        return true
     }
 
     func refresh() async {
         guard authenticated, let candidate = credentials, !busy else { return }
+        cancelAutomaticReads()
         busy = true; let ticket = generation; listErrors = []; message = nil
         defer { if ticket == generation { busy = false } }
-        do {
-            let result = try await fetchFavorites(candidate)
-            guard ticket == generation else { return }
-            favorites = mergingOptimisticFavorites(result); pendingFavorites.removeAll()
-        } catch {
-            guard ticket == generation else { return }
-            if handleExpired(error) { return }
-            listErrors.append("收藏：" + safeMessage(error))
+        for kind in ListKind.allCases {
+            verifyingHistory = kind == .history
+            defer { if ticket == generation { verifyingHistory = false } }
+            do {
+                _ = try await readList(kind, candidate: candidate, ticket: ticket)
+                lastRead[kind] = Date()
+                if kind == .history { scheduleUploads(force: false) }
+            } catch {
+                guard ticket == generation, !Task.isCancelled else { return }
+                if handleExpired(error) { return }
+                listErrors.append(kind.rawValue + "：" + safeMessage(error))
+            }
         }
-        do {
-            let result = try await fetchHistory(candidate)
-            guard ticket == generation else { return }
-            history = result
-        } catch {
-            guard ticket == generation else { return }
-            if handleExpired(error) { return }
-            listErrors.append("账户历史：" + safeMessage(error))
-        }
-        do {
-            let online = try await fetchReservations(candidate, online: true)
-            let upcoming = try await fetchReservations(candidate, online: false)
-            guard ticket == generation else { return }
-            reservations = online + upcoming
-        } catch {
-            guard ticket == generation else { return }
-            if handleExpired(error) { return }
-            listErrors.append("账户预约：" + safeMessage(error))
-        }
-        do {
-            let result = try await fetchLikes(candidate)
-            guard ticket == generation else { return }
-            likes = result
-        } catch {
-            guard ticket == generation else { return }
-            if handleExpired(error) { return }
-            listErrors.append("账户点赞：" + safeMessage(error))
-        }
-        // Optional counters: a failure simply leaves them out.
         if let (raw,_) = try? await appJSON(candidate, path: "/reading/user/basic_info/get/v1/"), ticket == generation { stats = AccountRules.stats(raw) }
         if ticket == generation {
-            if listErrors.isEmpty { lastSyncAt = Date() }
             try? persist(); scheduleUploads(force: false)
         }
     }
@@ -370,8 +434,11 @@ final class AccountService: ObservableObject {
         scheduleUploads(force: force)
     }
     private func scheduleUploads(force: Bool) {
-        guard progressUploadsEnabled, authenticated, !pendingProgress.isEmpty else { return }
+        guard progressUploadsEnabled, authenticated,
+              pendingProgress.keys.contains(where: { !refusedUploads.contains($0) }) else { return }
+        if retryUpload != nil && !force { return }
         if force {
+            retryUpload?.cancel(); retryUpload = nil
             forceUploadPending = true
             if uploadWaiting { cancelUploads(keepForce: true) }
         }
@@ -392,16 +459,33 @@ final class AccountService: ObservableObject {
                 }
             }
             if !sendNow {
-                let delay = max(0, 15 - Date().timeIntervalSince(self.lastUpload))
+                let delay = max(0, 5 - Date().timeIntervalSince(self.lastUpload))
                 if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
             }
             guard !Task.isCancelled, ticket == self.generation, epoch == self.uploadEpoch, self.authenticated else { return }
             self.uploadWaiting = false
             guard let candidate = self.credentials else { return }
-            let entries = self.pendingProgress.values.sorted { $0.observedAtMS < $1.observedAtMS }
-            for entry in entries {
+            let entries = self.pendingProgress.values.sorted { $0.observedAtMS > $1.observedAtMS }
+            var remote: [LibraryEntry]?
+            for entry in entries where !self.refusedUploads.contains(entry.drama.id) {
                 guard !Task.isCancelled, ticket == self.generation, epoch == self.uploadEpoch, self.authenticated, self.progressUploadsEnabled else { return }
+                @MainActor func stillPending() -> Bool {
+                    guard let current = self.pendingProgress[entry.drama.id] else { return false }
+                    return current.revision == entry.revision
+                }
                 do {
+                    guard stillPending() else { continue }
+                    // Revalidate delayed uploads before replaying them over another device's newer progress.
+                    let age = Date().timeIntervalSince1970 - Double(entry.observedAtMS) / 1000
+                    if (age > 10 || self.retryDelay > 5) && remote == nil { remote = try await self.fetchProgressList(candidate) }
+                    guard !Task.isCancelled, ticket == self.generation, epoch == self.uploadEpoch else { return }
+                    guard stillPending() else { continue }
+                    if AccountRules.newerCloudProgress((remote ?? []) + self.history, dramaID: entry.drama.id, observedAtMS: entry.observedAtMS) {
+                        self.pendingProgress.removeValue(forKey: entry.drama.id)
+                        try? self.persist()
+                        self.requestSync([.history], minimumAge: 0)
+                        continue
+                    }
                     let record: [String:Any] = ["book_id":entry.drama.id,"item_id":entry.episode.id,
                         "vid_index":entry.episode.index,"current_play_time":entry.positionMS,"current_total_time":entry.durationMS,
                         "episode_count":entry.drama.episodeCount,"read_timestamp_ms":entry.observedAtMS,"book_type":2,
@@ -410,19 +494,40 @@ final class AccountService: ObservableObject {
                     self.lastUpload = Date()
                     _ = try await self.appJSON(candidate, path:"/reading/bookapi/read_progress/upload/v1/", body:ProtocolJSON.data(["books":[record],"write_mode":1]))
                     guard ticket == self.generation, epoch == self.uploadEpoch, self.authenticated else { return }
-                    if self.pendingProgress[entry.drama.id]?.revision == entry.revision { self.pendingProgress.removeValue(forKey: entry.drama.id) }
-                    self.lastSyncAt = Date()
-                    try self.persist()
+                    if stillPending() { self.pendingProgress.removeValue(forKey: entry.drama.id) }
+                    self.lastProgressUploadAt = Date()
+                    self.retryDelay = 5
+                    try? self.persist()
                 } catch {
-                    failed = true
                     guard !Task.isCancelled, ticket == self.generation, epoch == self.uploadEpoch else { return }
-                    if !self.handleExpired(error) { self.message = "进度已保留，待联网后继续同步。" }
+                    if self.handleExpired(error) { return }
+                    if error is AccountFailure {
+                        // No automatic replay of a rejected write. The user can retry from Settings.
+                        self.refusedUploads.insert(entry.drama.id)
+                        self.message = "这部剧的进度未能上传，可在账号设置中重试。"
+                        continue
+                    }
+                    failed = true
+                    self.retryLater()
                     return
                 }
             }
         }
     }
+    private func retryLater() {
+        let delay = retryDelay
+        retryDelay = min(delay * 2, 60)
+        retryUpload?.cancel()
+        retryUpload = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            self.retryUpload = nil
+            self.scheduleUploads(force: false)
+        }
+    }
+
     private func cancelUploads(keepForce: Bool = false) {
+        retryUpload?.cancel(); retryUpload = nil; retryDelay = 5
         uploadEpoch = UUID(); uploadTask?.cancel(); uploadTask = nil; uploadWaiting = false
         if !keepForce { forceUploadPending = false }
     }
@@ -431,6 +536,7 @@ final class AccountService: ObservableObject {
     /// Reserves an upcoming work. The write is followed by a separate read, because code 0 only acknowledges it; a failure is never retried.
     func reserve(_ work: RelatedWork) async {
         guard authenticated, let candidate = credentials, !busy, work.upcoming, let itemID = Int64(work.id), itemID > 0 else { return }
+        automaticReads.removeValue(forKey: .reservations)?.cancel()
         let ticket = generation; busy = true; message = nil
         defer { if ticket == generation { busy = false } }
         var submitted = false
@@ -471,6 +577,7 @@ final class AccountService: ObservableObject {
         guard !favoriteBusyIDs.contains(drama.id) else { return }
         guard !pendingFavorites.contains(drama.id) else { await refresh(); return }
         let ticket = generation
+        automaticReads.removeValue(forKey: .favorites)?.cancel()
         let wasPresent = favorites.contains { $0.id == drama.id }
         favoriteBusyIDs.insert(drama.id)
         favoriteOptimistic[drama.id] = (drama, add)
@@ -678,7 +785,7 @@ final class AccountService: ObservableObject {
             liked = AccountRules.likes(try await appJSON(candidate, path: "/reading/ugc/action/mget/v1/", params: params).0)
         }
         guard !liked.isEmpty else { return liked }
-        return try await enrich(liked, candidate: candidate, ticket: ticket)
+        return try await fillMissing(liked, candidate: candidate, ticket: ticket)
     }
 
     /// Watch records add works the progress list leaves out; a failure there keeps the progress list.
@@ -688,26 +795,39 @@ final class AccountService: ObservableObject {
         return (try? AccountRules.readHistory(raw)) ?? []
     }
 
+    private func fetchProgressList(_ candidate: AccountCredentials) async throws -> [LibraryEntry] {
+        let (raw, _) = try await appJSON(candidate, path: "/reading/bookapi/read_progress/list/v1/", params: ["book_types":"2","limit":"50"])
+        return try AccountRules.progressList(raw)
+    }
+
     private func fetchHistory(_ candidate: AccountCredentials) async throws -> [LibraryEntry] {
         let ticket = generation
-        let (raw,_) = try await appJSON(candidate, path: "/reading/bookapi/read_progress/list/v1/", params: ["book_types":"2","limit":"50"])
-        let data = ProtocolJSON.dictionary(raw["data"])
-        guard let rows = (raw["video_data"] ?? data["video_data"]) as? [[String:Any]] else { throw HGError.message("账户历史数据格式发生变化") }
-        var result = rows.compactMap { row -> LibraryEntry? in
-            guard let id = ProtocolJSON.identifier(row["series_id"] ?? row["book_id"]), let episode = ProtocolJSON.identifier(row["vid"]) else { return nil }
-            var stamp = Double(ProtocolJSON.text(row["last_watch_time"])) ?? 0
-            if stamp > 1e11 { stamp /= 1000 }
-            let drama = Drama(id: id, title: "剧集", coverURL: "", summary: "", episodeCount: ProtocolJSON.integer(row["episode_count"]))
-            return LibraryEntry(drama: drama, episodeID: episode, episodeIndex: max(1, ProtocolJSON.integer(row["vid_index"])), position: max(0, (Double(ProtocolJSON.text(row["current_play_time"])) ?? 0) / 1000), updatedAt: Date(timeIntervalSince1970: stamp))
-        }
-        guard rows.isEmpty || !result.isEmpty else { throw HGError.message("账户历史条目格式发生变化") }
+        async let records = fetchRecords(candidate)
+        let progress = try await fetchProgressList(candidate)
         guard ticket == generation else { throw CancellationError() }
-        result = AccountRules.mergingHistory(result + (await fetchRecords(candidate)))
-        let enriched = try await enrich(result.map(\.drama), candidate: candidate, ticket: ticket)
+        let result = AccountRules.mergingHistory(progress + (await records))
+        let enriched = try await fillMissing(result.map(\.drama), candidate: candidate, ticket: ticket)
         return zip(result, enriched).map { item, drama in
-            LibraryEntry(drama: drama, episodeID: item.episodeID, episodeIndex: item.episodeIndex, position: item.position, updatedAt: item.updatedAt)
+            LibraryEntry(drama: drama, episodeID: item.episodeID, episodeIndex: item.episodeIndex, position: item.position,
+                         updatedAt: item.updatedAt, completed: item.completed)
         }
     }
+
+    /// Polling changes positions much more often than it changes titles or posters.
+    private func fillMissing(_ values: [Drama], candidate: AccountCredentials, ticket: UUID) async throws -> [Drama] {
+        guard ticket == generation else { throw CancellationError() }
+        var known = [String: Drama]()
+        for drama in history.map(\.drama) + favorites + likes + reservations.map(\.drama) {
+            known[drama.id] = AccountRules.mergingMetadata(known[drama.id] ?? drama, update: drama)
+        }
+        let rows = values.map { AccountRules.mergingMetadata(known[$0.id] ?? $0, update: $0) }
+        let missing = rows.filter(AccountRules.needsMetadata)
+        guard !missing.isEmpty else { return rows }
+        let enriched = try await enrich(missing, candidate: candidate, ticket: ticket)
+        let byID = Dictionary(enriched.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return rows.map { AccountRules.mergingMetadata($0, update: byID[$0.id]) }
+    }
+
     private func fetchReservations(_ candidate: AccountCredentials, online: Bool) async throws -> [CloudReservation] {
         var collected: [CloudReservation] = []
         var seen = Set<String>()
@@ -823,7 +943,7 @@ final class AccountService: ObservableObject {
         cancelUploads(); pendingProgress = [:]
         generation = UUID(); AccountTransport.shared.cancelAndReset()
         credentials = nil; authenticated = false; busy = false; state = "登录已过期"
-        nickname = ""; avatarURL = ""; profileID = ""; favorites = []; history = []; reservations = []; likes = []; stats = nil; pendingFavorites = []; favoriteBusyIDs = []; favoriteOptimistic = [:]; lastSyncAt = nil
+        nickname = ""; avatarURL = ""; profileID = ""; favorites = []; history = []; reservations = []; likes = []; stats = nil; pendingFavorites = []; favoriteBusyIDs = []; favoriteOptimistic = [:]
         message = "登录会话已失效，请重新登录。"
         try? AccountVault.clear()
     }

@@ -54,6 +54,8 @@ final class PlayerSession: ObservableObject {
     #endif
     private var stopped = false
     private var lastSave = Date.distantPast
+    private var lastReported: (episode: String, milliseconds: Int64)?
+    private var seekingToResumePoint = false
     private var resumeAfterGesture = false
     /// Set by the player screen: manual episode changes slide like a page instead of cutting. Cleared on stop to break the cycle.
     var onSlide: (@MainActor (Int) -> Void)?
@@ -200,7 +202,7 @@ final class PlayerSession: ObservableObject {
             }
         }
         interruptionObserver = NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.pause(); self?.saveProgress(flush: true) }
+            Task { @MainActor in self?.pause() }
         }
         return next
     }
@@ -228,19 +230,28 @@ final class PlayerSession: ObservableObject {
         releaseActiveMedia(clearPlayerItem: false)
         activeMedia = media
         activeItem = item
-        qp.automaticallyWaitsToMinimizeStalling = currentStream == nil
+        // A seek can finish before the destination frame is buffered. Don't record zero
+        // or force immediate playback of an empty buffer when resuming another device.
+        seekingToResumePoint = startAt > 0.01
+        qp.automaticallyWaitsToMinimizeStalling = seekingToResumePoint || currentStream == nil
         qp.actionAtItemEnd = .pause
         preparing = false; buffering = autoPlay
         attachObservers(to: item, ticket: ticket)
         // Clear any leftover items in the queue before replacing current item.
         for existing in qp.items() where existing !== qp.currentItem { qp.remove(existing) }
         qp.replaceCurrentItem(with: item)
-        if startAt > 0.01 {
+        if seekingToResumePoint {
             let target = CMTime(seconds: startAt, preferredTimescale: 600)
-            qp.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            qp.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] succeeded in
                 Task { @MainActor in
                     guard let self, self.playID == ticket, !self.stopped else { return }
-                    if self.desiredAutoPlay { self.queuePlayer?.playImmediately(atRate: self.app.speed) }
+                    self.seekingToResumePoint = false
+                    guard succeeded else {
+                        self.buffering = false
+                        self.error = "暂时无法恢复观看进度，请重试。"
+                        return
+                    }
+                    if self.desiredAutoPlay { self.queuePlayer?.rate = self.app.speed }
                     else { self.queuePlayer?.pause(); self.buffering = false; if self.surfaceDisplayed, self.activeItem?.status == .readyToPlay { self.firstFrame(ticket: ticket) } }
                 }
             }
@@ -299,9 +310,11 @@ final class PlayerSession: ObservableObject {
     }
 
     func firstFrame(ticket: UUID) {
-        guard ticket == playID, !rendered, !preparing, error == nil, let player, !stopped,
+        guard ticket == playID, !rendered, !preparing, !seekingToResumePoint, error == nil, let player, !stopped,
               let item = activeItem, player.currentItem === item, item.status == .readyToPlay else { return }
         rendered = true; seamlessTransition = false; buffering = false
+        queuePlayer?.automaticallyWaitsToMinimizeStalling = currentStream == nil
+        if lastReported?.episode != episode.id { lastSave = .distantPast }
         recordHistoryStart(using: player)
         prefetchIfReady()
     }
@@ -319,6 +332,7 @@ final class PlayerSession: ObservableObject {
         else if isPlaying || (player?.rate ?? 0) > 0 { pause() }
         else { endHold(); endMessage = nil; desiredAutoPlay = true; currentStream?.resume(); player?.playImmediately(atRate: app.speed) }
     }
+    func flushPlaybackProgress() { saveProgress(flush: true) }
     func pause() { endHold(); desiredAutoPlay = false; player?.pause(); currentStream?.pause(); isPlaying = false; saveProgress(flush: true); updateNowPlayingInfo() }
 
     private func pauseForSleepTimer(_ message: String) {
@@ -370,7 +384,17 @@ final class PlayerSession: ObservableObject {
     func setSeeking(_ editing: Bool) {
         endHold()
         if editing { queueRecovery?.cancel(); previewPosition = position; scrubbing = true }
-        else { scrubbing = false; finished = false; endMessage = nil; player?.seek(to: CMTime(seconds: max(0, previewPosition), preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero); position = previewPosition; saveProgress() }
+        else {
+            scrubbing = false; finished = false; endMessage = nil
+            let ticket = playID
+            position = max(0, previewPosition)
+            player?.seek(to: CMTime(seconds: position, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] succeeded in
+                Task { @MainActor in
+                    guard succeeded, let self, self.playID == ticket, !self.stopped else { return }
+                    self.saveProgress(flush: true)
+                }
+            }
+        }
     }
     func next() { guard index + 1 < detail.episodes.count else { endMessage = "已到最后一集"; return }; go(to: index + 1) }
     func previous() { guard index > 0 else { endMessage = "已经是第一集"; return }; go(to: index - 1) }
@@ -431,7 +455,11 @@ final class PlayerSession: ObservableObject {
 
     private func recordEpisodeCompletion() {
         if rendered {
-            AccountService.shared.observePlayback(drama: detail.drama, episode: episode, position: duration, duration: duration, token: accountToken, force: true)
+            let account = AccountService.shared
+            if let historyOwner, historyOwner == account.historyOwner, accountToken == account.playbackToken,
+               account.progressUploadsEnabled {
+                account.observePlayback(drama: detail.drama, episode: episode, position: duration, duration: duration, token: accountToken, force: true)
+            }
             if let historyStore {
                 historyStore.updatePosition(dramaID: detail.drama.id, episodeID: episode.id, position: 0, completed: true)
                 historyStore.flush()
@@ -617,8 +645,18 @@ final class PlayerSession: ObservableObject {
             historyStore.updatePosition(dramaID: detail.drama.id, episodeID: episode.id, position: current)
             if flush { historyStore.flush() }
         }
-        AccountService.shared.observePlayback(drama: detail.drama, episode: episode, position: current, duration: duration, token: accountToken, force: flush)
         lastSave = Date()
+        let account = AccountService.shared
+        guard let historyOwner, historyOwner == account.historyOwner, accountToken == account.playbackToken,
+              account.progressUploadsEnabled, current.isFinite, current >= 0, current < 1e10, duration.isFinite, duration > 0 else { return }
+        let milliseconds = Int64(current * 1000)
+        // Dismissing an old, paused player must not give stale progress a newer timestamp.
+        if lastReported?.episode == episode.id && lastReported?.milliseconds == milliseconds {
+            if flush { account.flushPendingUploads() }
+            return
+        }
+        lastReported = (episode.id, milliseconds)
+        account.observePlayback(drama: detail.drama, episode: episode, position: current, duration: duration, token: accountToken, force: flush)
     }
 
     private func detachActiveItemObservers() {
