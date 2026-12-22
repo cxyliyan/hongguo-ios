@@ -250,6 +250,8 @@ final class AppModel: ObservableObject {
     }
 
     func play(_ detail: DramaDetail, index: Int? = nil, resume: LibraryEntry? = nil, recordsLocalHistory: Bool? = nil) {
+        openTask?.cancel()
+        openingDramaID = nil
         guard !detail.episodes.isEmpty else { openError = "这部剧暂时没有可播放剧集。"; return }
         let entry = resume ?? progress(for: detail.drama.id)
         let selected = index ?? entry?.resumeIndex(in: detail.episodes) ?? 0
@@ -258,23 +260,30 @@ final class AppModel: ObservableObject {
         playback = PlaybackRequest(detail: detail, index: bounded, position: savedPosition, recordsLocalHistory: recordsLocalHistory ?? (resume == nil))
     }
 
-    func play(_ drama: Drama, resume: LibraryEntry? = nil, localOnly: Bool = false) {
+    func play(_ drama: Drama, resume: LibraryEntry? = nil, localOnly: Bool = false,
+              loadedDetail: DramaDetail? = nil, preview: PlaybackRequest? = nil) {
         openTask?.cancel()
-        let owner = AccountService.shared.historyOwner
-        let deadline = ContinuousClock.now.advanced(by: .milliseconds(600))
-        if owner != nil && !localOnly { AccountService.shared.requestSync([.history]) }
+        let account = AccountService.shared
+        let token = account.playbackToken
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(1500))
+        if !localOnly { account.requestSync([.history], minimumAge: 0) }
         openingDramaID = drama.id
         openTask = Task { [weak self] in
             do {
-                let detail = try await DramaAPI.shared.detail(drama: drama)
-                if owner != nil && !localOnly && resume != nil {
-                    try await AccountService.shared.waitForHistory(until: deadline)
-                }
+                let detail: DramaDetail
+                if let cached = loadedDetail ?? preview?.detail { detail = cached }
+                else { detail = try await DramaAPI.shared.detail(drama: drama) }
+                if !localOnly { try await account.waitForHistory(until: deadline) }
                 try Task.checkCancellation()
                 guard let self else { return }
+                self.openTask = nil
                 self.openingDramaID = nil
-                guard AccountService.shared.historyOwner == owner else { return }
+                guard token == account.playbackToken else { return }
                 let latest = localOnly ? resume : self.latestProgress(for: drama.id, fallback: resume)
+                if let preview, latest?.resumeIndex(in: detail.episodes) == nil {
+                    self.playback = preview
+                    return
+                }
                 self.play(detail, resume: latest, recordsLocalHistory: true)
             } catch is CancellationError { }
             catch { self?.openingDramaID = nil; self?.openError = friendlyError(error) }

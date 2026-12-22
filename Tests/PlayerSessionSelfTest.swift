@@ -31,6 +31,8 @@ struct AVAudioSession {
     static let shared = AccountService()
     var playbackToken = UUID()
     var historyOwner: String?
+    var profileID = ""
+    var history = [LibraryEntry]()
     var progressUploadsEnabled = true
     var observations: [(episode: String, position: Double, duration: Double, force: Bool)] = []
     func flushPendingUploads() {}
@@ -286,6 +288,44 @@ enum RelatedWorks { static func nextSeason(_ works: [RelatedWork]) -> RelatedWor
         }
         next.stop()
         account.historyOwner = nil
+        account.profileID = "restored-account"
+        let prior = account.observations.count
+        let restoring = PlayerSession(request: PlaybackRequest(detail: detail), app: app)
+        restoring.start()
+        restoring.surfaceDisplayChanged(true)
+        try await until("unverified first frame") { restoring.rendered && restoring.duration > 0 && restoring.position > 0.1 }
+        restoring.pause()
+        precondition(account.observations.count == prior)
+        account.historyOwner = account.profileID
+        restoring.flushPlaybackProgress()
+        precondition(account.observations.count == prior, "verification uploaded a paused guest position")
+        restoring.setSeeking(true)
+        restoring.previewPosition = 3.25
+        restoring.setSeeking(false)
+        try await until("progress after startup authentication") {
+            account.observations.count == prior + 1 && abs((account.observations.last?.position ?? 0) - 3.25) < 0.05
+        }
+        precondition(app.library.historyStore(for: account.profileID).progress(for: "701")?.episodeID == "801")
+        let local = app.library.historyStore(for: account.profileID).progress(for: "701")!
+        var remote = LibraryEntry(drama: detail.drama, episodeID: "802", episodeIndex: 2,
+                                  position: 2.5, updatedAt: local.updatedAt.addingTimeInterval(-1))
+        account.history = [remote]
+        precondition(restoring.cloudResume == nil)
+        remote.updatedAt = local.updatedAt.addingTimeInterval(1)
+        account.history = [remote]
+        let target = restoring.cloudResume!
+        precondition(restoring.index == 0 && target.index == 1 && target.position == 2.5)
+        restoring.load(index: target.index, startAt: target.position)
+        try await until("resume newer episode from another device") {
+            restoring.rendered && restoring.isPlaying && restoring.index == 1 && restoring.position >= 2.5
+        }
+        precondition(restoring.cloudResume == nil, "remote history must not interrupt active playback")
+        account.history = []
+        restoring.stop()
+        account.historyOwner = nil
+        account.profileID = ""
+        print("PASS playback started before verification binds only new movement to the restored account")
+        print("PASS paused player offers a newer cloud episode and resumes it only on selection")
         print("PASS guest isolation, pause, exact seek, disabled uploads, stale player, account switch and completion")
     }
 

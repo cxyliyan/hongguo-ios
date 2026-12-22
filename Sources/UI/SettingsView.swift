@@ -553,19 +553,36 @@ struct AccountSettingsView: View {
     private var syncToggleFooter: String {
         if !account.authenticated { return "登录后默认同步新观看的内容，未登录时的历史不会上传。" }
         return account.progressUploadsEnabled
-            ? "仅上传登录后实际观看的进度。关闭后会清除待上传记录。"
+            ? "播放中约每 \(Int(ProgressUploadPolicy.interval)) 秒上传，暂停、切集或退出时立即尝试。关闭后会清除待上传记录。"
             : "观看进度仅保存在本机，仍会读取其他设备的记录。"
     }
 
     private var uploadStatusSubtitle: String {
         guard account.authenticated, account.progressUploadsEnabled else { return "观看进度仅保存在本机" }
-        if account.pendingProgressCount > 0 {
-            return "还有 \(account.pendingProgressCount) 条观看进度待同步"
+        var lines: [String] = []
+        if account.pendingProgressCount > 0 { lines.append("\(account.pendingProgressCount) 条待上传") }
+        if let upload = account.lastProgressUpload {
+            lines.append("上次上传 \(Self.formatSyncTime(upload.date))")
+            lines.append("《\(upload.title)》第 \(upload.episodeIndex) 集")
+            if let read = account.lastHistoryRefreshAt, read > upload.date,
+               let remote = account.history.first(where: { $0.id == upload.dramaID }),
+               remote.episodeIndex != upload.episodeIndex {
+                lines.append("云端记录为第 \(remote.episodeIndex) 集")
+            }
         }
-        if let date = account.lastProgressUploadAt {
-            return "最近上传于 \(Self.formatSyncTime(date))"
+        return lines.isEmpty ? "播放后自动上传" : lines.joined(separator: "\n")
+    }
+
+    private var refreshSubtitle: String {
+        if account.busy { return "正在与红果云端同步数据…" }
+        if !account.authenticated {
+            return account.hasCredentials ? "恢复网络后可重新验证并刷新数据" : "登录后自动同步账号数据"
         }
-        return "播放后自动上传"
+        if account.listErrors.contains(where: { $0.hasPrefix(AccountService.ListKind.history.rawValue) }) {
+            return "观看历史刷新失败，请重试"
+        }
+        guard let read = account.lastHistoryRefreshAt else { return "更新观看历史、收藏、点赞和预约" }
+        return "上次读取观看历史 \(Self.formatSyncTime(read))"
     }
 
     var body: some View {
@@ -695,7 +712,7 @@ struct AccountSettingsView: View {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text((!account.authenticated && account.hasCredentials) ? "重新验证并刷新账号" : "刷新账号数据")
-                            Text(account.busy ? "正在与红果云端同步数据…" : (account.authenticated ? "更新观看历史、收藏、点赞和预约" : (account.hasCredentials ? "恢复网络后可重新验证并刷新数据" : "登录后自动同步账号数据")))
+                            Text(refreshSubtitle)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -795,7 +812,7 @@ struct AccountSettingsView: View {
 
     private static let syncDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
-        formatter.dateFormat = "MM-dd HH:mm"
+        formatter.dateFormat = "MM-dd HH:mm:ss"
         return formatter
     }()
 

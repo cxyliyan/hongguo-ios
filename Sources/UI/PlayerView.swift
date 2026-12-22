@@ -47,6 +47,10 @@ struct PlayerScreen: View {
     /// Holding for 2× hides the same elements, for as long as the hold lasts.
     private var chromeHidden: Bool { touchLocked || cleanScreen || session.holding || adjustment != nil }
     private var playerPanelOpen: Bool { episodesVisible || speedsVisible || danmakuVisible || commentsVisible || detailVisible || moreVisible }
+    private var checkPausedHistory: Bool {
+        scenePhase == .active && account.authenticated && session.rendered && !session.isPlaying &&
+            !session.buffering && !session.preparing && session.error == nil
+    }
     private var loadingPhase: PlayerLoadingPhase { PlayerLoadingPhase(ticket: session.playID, waiting: session.preparing || session.buffering || (!session.rendered && session.player != nil)) }
     /// Just under a picture wider than tall, as in the official app.
     private var fullScreenOffered: Bool {
@@ -114,6 +118,13 @@ struct PlayerScreen: View {
                 surface.unbind()
                 InterfaceOrientationLock.lock(InterfaceOrientationLock.free, rotate: false)
             }
+            .task(id: checkPausedHistory) {
+                guard checkPausedHistory else { return }
+                while !Task.isCancelled {
+                    do { try await Task.sleep(for: .seconds(10)) } catch { return }
+                    account.requestSync([.history], minimumAge: 8)
+                }
+            }
             .onChange(of: scenePhase) { phase in
                 if phase == .active {
                     surface.setVideoLayerAttached(true)
@@ -122,6 +133,7 @@ struct PlayerScreen: View {
                 guard phase == .background else { return }
                 adjustment = nil
                 session.flushPlaybackProgress()
+                AccountService.shared.finishUploadsInBackground()
                 guard !surface.pipActive, !surface.pipStarting else { return }
                 if model.backgroundPlayback {
                     // Keep audio playing in background by detaching the video layer while offscreen.
@@ -269,6 +281,18 @@ struct PlayerScreen: View {
                 else if chromeHidden { EmptyView() }
                 else if !session.isPlaying && session.player != nil {
                     pausedPlayControl(size: 64)
+                    if let resume = session.cloudResume {
+                        Button {
+                            session.load(index: resume.index, startAt: resume.position)
+                        } label: {
+                            Label("续看云端第 \(session.detail.episodes[resume.index].index) 集 · \(timeLabel(resume.position))",
+                                  systemImage: "icloud")
+                                .font(.footnote.weight(.medium)).padding(.horizontal, 14).frame(minHeight: 44)
+                                .background(.black.opacity(0.65), in: Capsule())
+                        }
+                        .buttonStyle(.plain).padding(.top, 8)
+                        .accessibilityIdentifier("player.cloudResume")
+                    }
                 }
                 Spacer(minLength: 10)
                 if let end = session.endMessage { chrome { Text(end).font(.caption).foregroundStyle(.white.opacity(0.82)).padding(.bottom, 10) } }

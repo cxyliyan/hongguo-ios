@@ -705,22 +705,26 @@ private struct ImmersivePage: View {
     }
 
     private var active: Bool { preview.dramaID == drama.id }
-    private var continueEpisode: Episode? { active && preview.ended ? preview.detail?.episodes.dropFirst().first : nil }
+    private var continueEpisode: Episode? {
+        guard active, let detail = preview.detail else { return nil }
+        if let index = watchedEntry?.resumeIndex(in: detail.episodes) { return detail.episodes[index] }
+        return preview.ended ? detail.episodes.dropFirst().first : nil
+    }
     private var totalEpisodes: Int { (active ? preview.detail?.episodes.count : nil) ?? drama.episodeCount }
     private var heatLabel: String {
         guard active, let detail = preview.detail else { return "" }
         return SeriesMetricFormat.heatDisplay(hotScore: detail.hotScore, heatText: detail.heatText)
     }
     private var watchedEntry: LibraryEntry? {
-        guard let entry = model.progress(for: drama.id), entry.episodeIndex > 1 else { return nil }
+        guard let entry = model.progress(for: drama.id), !entry.episodeID.isEmpty else { return nil }
         return entry
     }
 
     private var statusPill: some View {
         let continues = continueEpisode != nil
         let statusText: String = {
-            if continues { return "EP.01 已看完" }
             if let watched = watchedEntry { return "看至第 \(watched.episodeIndex) 集" }
+            if continues { return "EP.01 已看完" }
             if active && preview.player != nil { return "试播 · EP.01" }
             if totalEpisodes > 0 { return "全 \(totalEpisodes) 集" }
             return "精选短剧"
@@ -817,13 +821,12 @@ private struct ImmersivePage: View {
         .animation(.spring(response: 0.45, dampingFraction: 0.78), value: continues)
     }
 
-    /// 立即播放 continues the preview in the full player from where it is; after episode 1 ends, 继续播放 opens episode 2.
+    /// Only use the preview's position when there is no actual viewing history.
     private func playFull() {
-        if continueEpisode != nil, let detail = preview.detail {
-            model.playback = PlaybackRequest(detail: detail, index: 1, position: 0, recordsLocalHistory: true)
-        } else if active, let detail = preview.detail, !preview.ended {
-            model.playback = PlaybackRequest(detail: detail, index: 0, position: preview.position, recordsLocalHistory: true)
-        } else { model.play(drama) }
+        guard active, let detail = preview.detail, !detail.episodes.isEmpty else { model.play(drama); return }
+        let fallback = PlaybackRequest(detail: detail, index: preview.ended && detail.episodes.count > 1 ? 1 : 0,
+                                       position: preview.ended ? 0 : preview.position, recordsLocalHistory: true)
+        model.play(drama, resume: watchedEntry, preview: fallback)
     }
 
     private func rail(_ symbol: String, _ label: String, tint: Color = .white) -> some View {

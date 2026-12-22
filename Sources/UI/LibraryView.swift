@@ -43,6 +43,11 @@ struct LibraryView: View {
                 }.padding(.horizontal, 20).padding(.top, wide ? 6 : 8).padding(.bottom, 20)
             }
         }.navigationTitle("片单").appBackground(model.appearance).tabRoot(model.appearance)
+            .refreshable {
+                guard account.authenticated else { return }
+                if section == 1 { await account.refreshHistory() }
+                else { await account.refresh() }
+            }
             .onChange(of: owner) { _ in editing = false; section = 0 }
             .onChange(of: section) { _ in editing = false }
     }
@@ -85,7 +90,12 @@ private struct LibraryGrid: View {
                     let scoped = library.historyStore(for: owner)
                     if let error = scoped.storageError { FailureView(message: error) { scoped.reload() } }
                     ForEach(account.listErrors.filter { $0.contains(favorites ? "收藏" : "历史") }, id: \.self) { message in
-                        FailureView(message: message) { Task { await account.refresh() } }
+                        FailureView(message: message) {
+                            Task {
+                                if favorites { await account.refresh() }
+                                else { await account.refreshHistory() }
+                            }
+                        }
                     }
                 }
                 if entries.isEmpty && !library.storageLocked { EmptyStateView(symbol: favorites ? "star" : "clock.arrow.circlepath", title: favorites ? "把喜欢的故事留在这里" : "从一部好剧开始", message: favorites ? "在首页、详情或播放器中点星标收藏。" : "开始播放后，这里会记住看到哪一集。") }
@@ -172,6 +182,7 @@ struct PlayHistoryView: View {
             }.padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 20)
         }
         .appBackground(model.appearance).navigationTitle("播放历史").navigationBarTitleDisplayMode(.inline).secondaryPage()
+        .refreshable { if showsAccount { await account.refreshHistory() } }
         .toolbar { ToolbarItem(placement: .topBarTrailing) { LibraryActions(favorites: false, owner: showsAccount ? account.historyOwner : nil, editing: $editing) } }
         .onChange(of: showsAccount) { _ in editing = false }
     }

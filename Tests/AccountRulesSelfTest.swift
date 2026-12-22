@@ -87,6 +87,28 @@ struct AccountRulesSelfTest {
         try check(AccountRules.newerCloudProgress(rewind, dramaID: "701", observedAtMS: 1700000000123), "discard-stale-offline-upload")
         try check(!AccountRules.newerCloudProgress(rewind, dramaID: "701", observedAtMS: 1700000000124), "equal-time-is-not-newer")
         try check(!AccountRules.newerCloudProgress(rewind, dramaID: "702", observedAtMS: 1), "independent-drama")
+        partial["last_watch_time"] = 1700000012
+        let newerWatch = try AccountRules.progressList(["video_data": [partial]])
+        try check(newerWatch.first?.updatedAt.timeIntervalSince1970 == 1700000012, "normalize-seconds-before-comparing-with-ms")
+        try check(AccountRules.refreshedHistory([], cached: newerWatch, complete: true).isEmpty, "complete-refresh-drops-removed-history")
+        var policy = ProgressUploadPolicy()
+        let start = Date(timeIntervalSince1970: 1700000000)
+        var sent: [Int] = []
+        for tick in 0..<60 {
+            let now = start.addingTimeInterval(Double(tick))
+            if policy.delay(episodeID: "801", now: now, force: false) == 0 {
+                sent.append(tick)
+                policy.started(episodeID: "801", now: now)
+            }
+        }
+        try check(sent == [0, 15, 30, 45], "four-periodic-writes-per-minute")
+        try check(policy.delay(episodeID: "802", now: start.addingTimeInterval(46), force: false) == 2, "new-episode-short-gap")
+        try check(policy.delay(episodeID: "801", now: start.addingTimeInterval(46), force: true) == 0, "pause-does-not-wait")
+        policy.refused("701", now: start)
+        policy.observed("701", now: start.addingTimeInterval(59))
+        try check(policy.blocked("701") && !policy.blocked("702"), "refusal-cooldown-per-title")
+        policy.observed("701", now: start.addingTimeInterval(60))
+        try check(!policy.blocked("701"), "new-progress-after-cooldown-is-eligible")
         partial["current_play_time"] = "1e99"
         try check((try? AccountRules.progressList(["video_data": [partial]])) == nil, "malformed-position-rejected")
         let accountStats = AccountRules.stats(["data":["follow_user_num":1,"fans_num":2,"recv_digg_num":3]])

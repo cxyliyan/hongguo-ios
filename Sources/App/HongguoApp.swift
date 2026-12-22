@@ -30,7 +30,10 @@ struct RootView: View {
         .onAppear { model.startAppearanceTracking(); if !hasChosenTheme { pendingTheme = model.theme; welcomeVisible = true } }
         .onChange(of: systemScheme) { _ in model.refreshSystemAppearance() }
         .onChange(of: scenePhase) { phase in
-            if phase != .active { library.flush() }
+            if phase != .active {
+                library.flush()
+                if phase == .background && model.playback == nil { AccountService.shared.finishUploadsInBackground() }
+            }
             else {
                 model.startAppearanceTracking()
                 let account = AccountService.shared

@@ -8,6 +8,30 @@ struct AccountStats: Sendable {
     var likes: Int?
 }
 
+/// Local checkpoints can replace a queued sample without moving its send deadline.
+struct ProgressUploadPolicy {
+    static let interval: TimeInterval = 15
+    private var lastAttempt: (episodeID: String, date: Date)?
+    private var refusals = [String: Date]()
+
+    func delay(episodeID: String, now: Date, force: Bool) -> TimeInterval {
+        guard !force, let lastAttempt else { return 0 }
+        // A short gap after completing the previous episode still lets the new one appear promptly.
+        let spacing = lastAttempt.episodeID == episodeID ? Self.interval : 3
+        return max(0, spacing - max(0, now.timeIntervalSince(lastAttempt.date)))
+    }
+
+    mutating func started(episodeID: String, now: Date) { lastAttempt = (episodeID, now) }
+    mutating func refused(_ id: String, now: Date) { refusals[id] = now }
+    func blocked(_ id: String) -> Bool { refusals[id] != nil }
+    mutating func allowManualRetry() { refusals.removeAll() }
+
+    /// A refusal blocks that write. Only a fresh observation after cooldown or a manual retry reopens it.
+    mutating func observed(_ id: String, now: Date) {
+        if let refusal = refusals[id], now.timeIntervalSince(refusal) >= 60 { refusals[id] = nil }
+    }
+}
+
 enum AccountRules {
     private static let whitespaceAndControls = CharacterSet.whitespacesAndNewlines.union(.controlCharacters)
 
@@ -108,6 +132,13 @@ enum AccountRules {
         return Array(order.compactMap { byID[$0] }.sorted { $0.updatedAt > $1.updatedAt }.prefix(limit))
     }
 
+    /// A delayed server replica may return an older episode. Preserve the newest observation
+    /// for matching IDs, but only a complete refresh can remove a title from this snapshot.
+    static func refreshedHistory(_ incoming: [LibraryEntry], cached: [LibraryEntry], complete: Bool) -> [LibraryEntry] {
+        let ids = Set(incoming.map(\.id))
+        return mergingHistory(incoming + cached.filter { !complete || ids.contains($0.id) }, limit: 100)
+    }
+
     /// Light `bookshelf/video/list` shelf: ids and times only, newest first. Accounts on this logic get
     /// `data: null` from the older `video/info` read (Android issue #6, 2026-11-11).
     static func favoriteList(_ raw: [String: Any]) throws -> [String] {
@@ -173,8 +204,9 @@ enum AccountRules {
         guard !ProtocolJSON.bool(row["is_delete"]),
               let id = seriesKeys.compactMap({ ProtocolJSON.identifier(row[$0]) }).first,
               let episode = ProtocolJSON.identifier(row["vid"]) ?? ProtocolJSON.identifier(row["item_id"]) else { return nil }
-        var stamp = [number(["read_timestamp_ms"]), number(["last_watch_time"])].compactMap { $0 }.first { $0 > 0 } ?? 0
-        if stamp > 1e10 { stamp /= 1000 }
+        // The two fields may be in different units and one can still describe an earlier watch.
+        let stamp = ["read_timestamp_ms", "last_watch_time"].compactMap { number([$0]) }
+            .map { $0 > 1e10 ? $0 / 1000 : $0 }.max() ?? 0
         let ms = number(progressList ? ["current_play_time", "current_play_position"] : ["current_play_position", "current_play_time"]) ?? 0
         let total = number(["current_total_time"]) ?? 0
         guard stamp < 1e10, ms < 1e13, total < 1e13 else { return nil }

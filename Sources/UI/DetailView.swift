@@ -92,7 +92,7 @@ struct DetailView: View {
 
     @ViewBuilder private var playButton: some View {
         if let detail, !detail.episodes.isEmpty {
-            Button { model.play(detail, index: selected, resume: latestProgress, recordsLocalHistory: true) } label: { Label("播放第 \(detail.episodes[min(selected, detail.episodes.count - 1)].index) 集", systemImage: "play.fill").font(.headline).frame(maxWidth: .infinity).frame(height: 52) }.buttonStyle(.borderedProminent).tint(model.appearance.accent).padding(.horizontal, 20).padding(.vertical, 12).background(model.appearance.background)
+            Button { model.play(drama, resume: latestProgress, loadedDetail: detail) } label: { Label("播放第 \(detail.episodes[min(selected, detail.episodes.count - 1)].index) 集", systemImage: "play.fill").font(.headline).frame(maxWidth: .infinity).frame(height: 52) }.buttonStyle(.borderedProminent).tint(model.appearance.accent).padding(.horizontal, 20).padding(.vertical, 12).background(model.appearance.background)
         }
     }
 
@@ -100,7 +100,7 @@ struct DetailView: View {
         let current = detail?.drama ?? drama
         let totalEpisodes = detail?.episodes.count ?? drama.episodeCount
         let episodesText = totalEpisodes > 0 ? "全 \(totalEpisodes) 集" : (loading ? "正在读取剧集" : "短剧详情")
-        let progressEntry = resume ?? model.progress(for: drama.id)
+        let progressEntry = latestProgress
         let watchedCaption: String? = {
             if let entry = progressEntry {
                 if entry.seriesCompleted { return "全剧已看完" }

@@ -61,7 +61,9 @@ final class PlayerSession: ObservableObject {
     var onSlide: (@MainActor (Int) -> Void)?
     private let initialPosition: Double
     private let accountToken: UUID
-    private let historyOwner: String?
+    private var historyOwner: String?
+    private let restoringOwner: String?
+    private var unverifiedPosition: (episode: String, seconds: Double)?
     private var historyStore: LibraryStore? {
         guard historyOwner == AccountService.shared.historyOwner,
               historyOwner == nil || accountToken == AccountService.shared.playbackToken,
@@ -74,8 +76,10 @@ final class PlayerSession: ObservableObject {
     init(request: PlaybackRequest, app: AppModel) {
         detail = request.detail; index = request.index; initialPosition = request.position
         recordsLocalHistory = request.recordsLocalHistory; self.app = app
-        accountToken = AccountService.shared.playbackToken
-        historyOwner = AccountService.shared.historyOwner
+        let account = AccountService.shared
+        accountToken = account.playbackToken
+        historyOwner = account.historyOwner
+        restoringOwner = account.historyOwner == nil && !account.profileID.isEmpty ? account.profileID : nil
         sleepTimer.isActivelyPlaying = { [weak self] in
             guard let self else { return false }
             return self.isPlaying || (self.player?.rate ?? 0) > 0
@@ -320,11 +324,41 @@ final class PlayerSession: ObservableObject {
     }
 
     private func recordHistoryStart(using player: AVPlayer) {
+        let value = player.currentTime().seconds
+        let current = value.isFinite ? max(0, value) : position
+        bindRestoredAccount(at: current)
         if let historyStore {
-            let value = player.currentTime().seconds
-            historyStore.record(drama: detail.drama, episode: episode, position: value.isFinite ? max(0, value) : position)
+            historyStore.record(drama: detail.drama, episode: episode, position: current)
             historyStore.flush()
         }
+    }
+
+    /// Cold launch can render the first frame before verification finishes. Only attach
+    /// subsequent movement to that same saved account. A paused guest sample stays local.
+    @discardableResult
+    private func bindRestoredAccount(at current: Double) -> Bool {
+        let account = AccountService.shared
+        guard historyOwner == nil, let restoringOwner, accountToken == account.playbackToken else { return false }
+        guard account.historyOwner == restoringOwner else {
+            unverifiedPosition = (episode.id, current)
+            return false
+        }
+        guard unverifiedPosition?.episode != episode.id || unverifiedPosition?.seconds != current else { return false }
+        historyOwner = restoringOwner
+        return true
+    }
+
+    /// A second device may have continued this show while this player was paused.
+    /// Leave the current picture alone unless the viewer chooses the cloud position.
+    var cloudResume: (index: Int, position: Double)? {
+        guard !desiredAutoPlay, !isPlaying, !stopped, rendered, !scrubbing, historyOwner != nil,
+              let local = historyStore?.progress(for: detail.drama.id),
+              let remote = AccountService.shared.history.first(where: { $0.id == detail.drama.id }),
+              remote.updatedAt > local.updatedAt, !remote.seriesCompleted,
+              let target = remote.resumeIndex(in: detail.episodes) else { return nil }
+        let seconds = remote.completed ? 0 : remote.position
+        guard target != index || abs(seconds - local.position) >= 2 else { return nil }
+        return (target, seconds)
     }
 
     func toggle() {
@@ -455,6 +489,9 @@ final class PlayerSession: ObservableObject {
 
     private func recordEpisodeCompletion() {
         if rendered {
+            if bindRestoredAccount(at: duration) {
+                historyStore?.record(drama: detail.drama, episode: episode, position: duration)
+            }
             let account = AccountService.shared
             if let historyOwner, historyOwner == account.historyOwner, accountToken == account.playbackToken,
                account.progressUploadsEnabled {
@@ -641,8 +678,10 @@ final class PlayerSession: ObservableObject {
         guard rendered, !finished else { return }
         let value = activeItem?.currentTime().seconds ?? position
         let current = value.isFinite ? max(0, value) : position
+        let restored = bindRestoredAccount(at: current)
         if let historyStore {
-            historyStore.updatePosition(dramaID: detail.drama.id, episodeID: episode.id, position: current)
+            if restored { historyStore.record(drama: detail.drama, episode: episode, position: current) }
+            else { historyStore.updatePosition(dramaID: detail.drama.id, episodeID: episode.id, position: current) }
             if flush { historyStore.flush() }
         }
         lastSave = Date()

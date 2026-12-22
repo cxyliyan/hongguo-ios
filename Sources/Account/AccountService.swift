@@ -4,6 +4,9 @@ import Foundation
 import Combine
 import CryptoKit
 import Security
+#if os(iOS)
+import UIKit
+#endif
 
 struct CloudReservation: Identifiable, Codable, Equatable {
     var id: String { drama.id }
@@ -33,6 +36,14 @@ private struct AccountSnapshot: Codable {
     var reservations: [CloudReservation]
     var pendingProgress: [CloudProgressUpload]?
     var likes: [Drama]?
+    var lastProgressUpload: ProgressReceipt?
+}
+
+struct ProgressReceipt: Codable {
+    let date: Date
+    let dramaID: String
+    let title: String
+    let episodeIndex: Int
 }
 
 private struct CloudProgressUpload: Codable {
@@ -137,11 +148,15 @@ final class AccountService: ObservableObject {
     @Published private(set) var pendingFavorites = Set<String>()
     @Published private(set) var favoriteBusyIDs = Set<String>()
     @Published private(set) var pendingProgressCount = 0
-    @Published private(set) var lastProgressUploadAt: Date?
+    @Published private(set) var lastProgressUpload: ProgressReceipt?
+    @Published private(set) var lastHistoryRefreshAt: Date?
     @Published var progressUploadsEnabled = AccountRules.uploadsEnabled(in: .standard) {
         didSet {
             UserDefaults.standard.set(progressUploadsEnabled, forKey: "account.progressUploadsEnabled")
-            if !progressUploadsEnabled { cancelUploads(); refusedUploads.removeAll(); pendingProgress = [:]; try? persist() }
+            if !progressUploadsEnabled {
+                cancelUploads(); uploadPolicy = ProgressUploadPolicy()
+                pendingProgress = [:]; lastProgressUpload = nil; try? persist()
+            }
         }
     }
     private var credentials: AccountCredentials?
@@ -150,10 +165,10 @@ final class AccountService: ObservableObject {
         didSet {
             cancelAutomaticReads()
             lastRead.removeAll()
-            refusedUploads.removeAll()
+            uploadPolicy = ProgressUploadPolicy()
             verifyingHistory = false
-            lastProgressUploadAt = nil
-            lastUpload = .distantPast
+            lastProgressUpload = nil
+            lastHistoryRefreshAt = nil
         }
     }
     enum ListKind: String, CaseIterable {
@@ -163,18 +178,33 @@ final class AccountService: ObservableObject {
     private var lastRead: [ListKind: Date] = [:]
     private var retryUpload: Task<Void, Never>?
     private var retryDelay = 5
-    private var refusedUploads = Set<String>()
+    private var uploadPolicy = ProgressUploadPolicy()
+    private static let progressRefusedMessage = "进度未能上传，可在账号设置中重试。"
     private var verifyingHistory = false
+    private var historyMetadata: Task<Void, Never>?
     private var favoriteOptimistic = [String: (drama: Drama, add: Bool)]()
     private var pendingProgress = [String:CloudProgressUpload]() {
-        didSet { pendingProgressCount = pendingProgress.count }
+        didSet { if pendingProgressCount != pendingProgress.count { pendingProgressCount = pendingProgress.count } }
     }
     private var uploadTask: Task<Void,Never>?
     private var uploadEpoch = UUID()
     private var uploadWaiting = false
     private var forceUploadPending = false
-    private var lastUpload = Date.distantPast
+    #if os(iOS)
+    private var backgroundUpload: UIBackgroundTaskIdentifier = .invalid
+    #endif
     private var session: URLSession { AccountTransport.shared.session }
+
+    #if PROGRESS_SYNC_TESTS
+    // Host tests use two isolated clients, no Keychain, signing or external requests.
+    private var testRequest: ((String, Data?) async throws -> [String: Any])!
+    init(testRequest: @escaping (String, Data?) async throws -> [String: Any]) {
+        self.testRequest = testRequest
+        credentials = AccountCredentials(cookie: "", source: "APP")
+        profileID = "test"
+        authenticated = true
+    }
+    #endif
 
     private init() {
         do {
@@ -182,7 +212,10 @@ final class AccountService: ObservableObject {
                 credentials = snapshot.credentials; profileID = snapshot.profileID; nickname = snapshot.nickname
                 avatarURL = snapshot.avatarURL.flatMap(AccountRules.safeImageURL) ?? ""
                 favorites = snapshot.favorites; history = snapshot.history; reservations = snapshot.reservations; likes = snapshot.likes ?? []
-                if progressUploadsEnabled { for entry in snapshot.pendingProgress ?? [] { pendingProgress[entry.drama.id] = entry } }
+                if progressUploadsEnabled {
+                    lastProgressUpload = snapshot.lastProgressUpload
+                    for entry in snapshot.pendingProgress ?? [] { pendingProgress[entry.drama.id] = entry }
+                }
                 pendingProgressCount = pendingProgress.count
                 state = "登录态待验证"
             }
@@ -199,8 +232,31 @@ final class AccountService: ObservableObject {
     }
     func clearMessage() { message = nil }
     func flushPendingUploads(manual: Bool = false) {
-        if manual { refusedUploads.removeAll() }
+        if manual {
+            uploadPolicy.allowManualRetry()
+            retryUpload?.cancel(); retryUpload = nil
+        }
         scheduleUploads(force: true)
+    }
+
+    /// The player has already saved its latest position. Only cover the pending network work.
+    func finishUploadsInBackground() {
+        flushPendingUploads()
+        #if os(iOS)
+        guard uploadTask != nil, backgroundUpload == .invalid else { return }
+        backgroundUpload = UIApplication.shared.beginBackgroundTask(withName: "Playback progress") { [weak self] in
+            self?.endBackgroundUpload()
+        }
+        #endif
+    }
+
+    private func endBackgroundUpload() {
+        #if os(iOS)
+        guard backgroundUpload != .invalid else { return }
+        let identifier = backgroundUpload
+        backgroundUpload = .invalid
+        UIApplication.shared.endBackgroundTask(identifier)
+        #endif
     }
 
     func importCookie(_ cookie: String, source: String = "WEBSITE", deviceID: String = "", installID: String = "") async {
@@ -292,14 +348,15 @@ final class AccountService: ObservableObject {
     private func cancelAutomaticReads() {
         for task in automaticReads.values { task.cancel() }
         automaticReads.removeAll()
+        historyMetadata?.cancel(); historyMetadata = nil
     }
 
     /// Silent, coalesced reads. They never block a favorite/reservation write or clear its feedback.
     func requestSync(_ kinds: [ListKind] = ListKind.allCases, minimumAge: TimeInterval = 2) {
-        guard authenticated, !busy, let candidate = credentials else { return }
+        guard authenticated, let candidate = credentials else { return }
         let ticket = generation
         for kind in kinds {
-            guard automaticReads[kind] == nil,
+            guard (!busy || (kind == .history && !verifyingHistory)), automaticReads[kind] == nil,
                   Date().timeIntervalSince(lastRead[kind] ?? .distantPast) >= minimumAge,
                   kind != .favorites || favoriteBusyIDs.isEmpty else { continue }
             lastRead[kind] = Date()
@@ -315,16 +372,25 @@ final class AccountService: ObservableObject {
                 } catch {
                     guard ticket == self.generation, !Task.isCancelled else { return }
                     // Keep the last usable snapshot on a transient network failure.
-                    _ = self.handleExpired(error)
+                    if self.handleExpired(error) { return }
+                    if kind == .history && !self.listErrors.contains(where: { $0.hasPrefix(kind.rawValue) }) {
+                        self.listErrors.append("账户历史：刷新失败，请检查网络后重试。")
+                    }
                 }
             }
         }
     }
 
-    /// Give an already running history read a short head start on a direct resume.
-    /// The deadline includes the time spent requesting the episode list.
+    func refreshHistory() async {
+        requestSync([.history], minimumAge: 0)
+        await automaticReads[.history]?.value
+    }
+
+    /// Skip the wait for posters. A slow network must not prevent offline resume.
     func waitForHistory(until deadline: ContinuousClock.Instant) async throws {
-        while (verifyingHistory || automaticReads[.history] != nil) && ContinuousClock.now < deadline {
+        while ContinuousClock.now < deadline {
+            let restoring = busy && !authenticated && !profileID.isEmpty
+            guard restoring || verifyingHistory || automaticReads[.history] != nil else { break }
             try await Task.sleep(for: .milliseconds(40))
         }
     }
@@ -336,10 +402,13 @@ final class AccountService: ObservableObject {
         try validate()
         switch kind {
         case .history:
-            let result = try await fetchHistory(candidate)
+            let before = history
+            let result = try await fetchHistory(candidate, ticket: ticket)
             try validate()
-            guard history != result else { return false }
-            history = result
+            if history != result { history = result }
+            lastHistoryRefreshAt = Date()
+            enrichHistory(candidate, ticket: ticket)
+            return before != result
         case .favorites:
             let result = try await fetchFavorites(candidate)
             try validate()
@@ -418,66 +487,74 @@ final class AccountService: ObservableObject {
     }
 
     func isFavorite(_ drama: Drama) -> Bool { favorites.contains { $0.id == drama.id } }
-    func resumePendingUploads() { scheduleUploads(force: false) }
+    func resumePendingUploads() {
+        endBackgroundUpload()
+        scheduleUploads(force: false)
+    }
     /// Called only for the current player after a displayed frame; never scans local history.
     func observePlayback(drama: Drama, episode: Episode, position: Double, duration: Double, token: UUID, force: Bool) {
         guard progressUploadsEnabled, authenticated, token == generation, position.isFinite, duration.isFinite,
               position >= 0, duration > 0, position < 1e10, duration < 1e10,
               ProtocolJSON.identifier(drama.id) != nil, ProtocolJSON.identifier(episode.id) != nil else { return }
+        let now = Date()
+        uploadPolicy.observed(drama.id, now: now)
         pendingProgress[drama.id] = CloudProgressUpload(drama: drama, episode: episode,
             positionMS: Int64(min(position, duration) * 1000), durationMS: Int64(duration * 1000),
-            observedAtMS: Int64(Date().timeIntervalSince1970 * 1000), revision: UUID())
+            observedAtMS: Int64(now.timeIntervalSince1970 * 1000), revision: UUID())
         if pendingProgress.count > 200, let oldest = pendingProgress.values.min(by: { $0.observedAtMS < $1.observedAtMS }) {
             pendingProgress.removeValue(forKey: oldest.drama.id)
         }
         try? persist()
-        scheduleUploads(force: force)
+        if !uploadPolicy.blocked(drama.id) { scheduleUploads(force: force) }
     }
     private func scheduleUploads(force: Bool) {
-        guard progressUploadsEnabled, authenticated,
-              pendingProgress.keys.contains(where: { !refusedUploads.contains($0) }) else { return }
-        if retryUpload != nil && !force { return }
-        if force {
-            retryUpload?.cancel(); retryUpload = nil
-            forceUploadPending = true
-            if uploadWaiting { cancelUploads(keepForce: true) }
+        guard progressUploadsEnabled, authenticated, retryUpload == nil,
+              let newest = pendingProgress.values.filter({ !uploadPolicy.blocked($0.drama.id) })
+                .max(by: { $0.observedAtMS < $1.observedAtMS }) else { return }
+        // Never interrupt a submitted write. A flush can supersede a sleeping timer.
+        if uploadTask != nil {
+            guard force else { return }
+            guard uploadWaiting else { forceUploadPending = true; return }
+            uploadTask?.cancel()
         }
-        // Keep one write in flight; a later acknowledgement may not discard newer observed progress.
-        guard uploadTask == nil else { return }
         let ticket = generation
         let epoch = UUID(); uploadEpoch = epoch
-        let sendNow = forceUploadPending || force
-        forceUploadPending = false
-        uploadWaiting = !sendNow
+        let delay = uploadPolicy.delay(episodeID: newest.episode.id, now: Date(), force: force)
+        uploadWaiting = delay > 0
         uploadTask = Task { [weak self] in
             guard let self else { return }
             var failed = false
             defer {
                 if ticket == self.generation && epoch == self.uploadEpoch {
                     self.uploadTask = nil; self.uploadWaiting = false
-                    if !failed && !self.pendingProgress.isEmpty { self.scheduleUploads(force: self.forceUploadPending) }
+                    let flush = self.forceUploadPending
+                    self.forceUploadPending = false
+                    if !failed && !self.pendingProgress.isEmpty { self.scheduleUploads(force: flush) }
+                    if self.uploadTask == nil || self.uploadWaiting { self.endBackgroundUpload() }
                 }
             }
-            if !sendNow {
-                let delay = max(0, 5 - Date().timeIntervalSince(self.lastUpload))
-                if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
-            }
+            if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
             guard !Task.isCancelled, ticket == self.generation, epoch == self.uploadEpoch, self.authenticated else { return }
             self.uploadWaiting = false
             guard let candidate = self.credentials else { return }
             let entries = self.pendingProgress.values.sorted { $0.observedAtMS > $1.observedAtMS }
             var remote: [LibraryEntry]?
-            for entry in entries where !self.refusedUploads.contains(entry.drama.id) {
+            for entry in entries where !self.uploadPolicy.blocked(entry.drama.id) {
                 guard !Task.isCancelled, ticket == self.generation, epoch == self.uploadEpoch, self.authenticated, self.progressUploadsEnabled else { return }
                 @MainActor func stillPending() -> Bool {
                     guard let current = self.pendingProgress[entry.drama.id] else { return false }
                     return current.revision == entry.revision
                 }
+                var submitted = false
                 do {
                     guard stillPending() else { continue }
                     // Revalidate delayed uploads before replaying them over another device's newer progress.
                     let age = Date().timeIntervalSince1970 - Double(entry.observedAtMS) / 1000
-                    if (age > 10 || self.retryDelay > 5) && remote == nil { remote = try await self.fetchProgressList(candidate) }
+                    if (age > 10 || self.retryDelay > 5) && remote == nil {
+                        async let records = self.fetchHistoryFeed(.records, candidate: candidate)
+                        let progress = try await self.fetchProgressList(candidate)
+                        remote = progress + (try await records ?? [])
+                    }
                     guard !Task.isCancelled, ticket == self.generation, epoch == self.uploadEpoch else { return }
                     guard stillPending() else { continue }
                     if AccountRules.newerCloudProgress((remote ?? []) + self.history, dramaID: entry.drama.id, observedAtMS: entry.observedAtMS) {
@@ -491,20 +568,22 @@ final class AccountService: ObservableObject {
                         "episode_count":entry.drama.episodeCount,"read_timestamp_ms":entry.observedAtMS,"book_type":2,
                         "progress_rate":String(Double(entry.positionMS) / Double(max(1,entry.durationMS))),
                         "player_cumulative_total_duration":entry.positionMS]
-                    self.lastUpload = Date()
+                    self.uploadPolicy.started(episodeID: entry.episode.id, now: Date())
+                    submitted = true
                     _ = try await self.appJSON(candidate, path:"/reading/bookapi/read_progress/upload/v1/", body:ProtocolJSON.data(["books":[record],"write_mode":1]))
                     guard ticket == self.generation, epoch == self.uploadEpoch, self.authenticated else { return }
                     if stillPending() { self.pendingProgress.removeValue(forKey: entry.drama.id) }
-                    self.lastProgressUploadAt = Date()
+                    self.lastProgressUpload = ProgressReceipt(date: Date(), dramaID: entry.drama.id,
+                                                              title: entry.drama.title, episodeIndex: entry.episode.index)
+                    if self.pendingProgress.isEmpty, self.message == Self.progressRefusedMessage { self.message = nil }
                     self.retryDelay = 5
                     try? self.persist()
                 } catch {
                     guard !Task.isCancelled, ticket == self.generation, epoch == self.uploadEpoch else { return }
                     if self.handleExpired(error) { return }
-                    if error is AccountFailure {
-                        // No automatic replay of a rejected write. The user can retry from Settings.
-                        self.refusedUploads.insert(entry.drama.id)
-                        self.message = "这部剧的进度未能上传，可在账号设置中重试。"
+                    if submitted && error is AccountFailure {
+                        self.uploadPolicy.refused(entry.drama.id, now: Date())
+                        self.message = Self.progressRefusedMessage
                         continue
                     }
                     failed = true
@@ -526,10 +605,11 @@ final class AccountService: ObservableObject {
         }
     }
 
-    private func cancelUploads(keepForce: Bool = false) {
+    private func cancelUploads() {
         retryUpload?.cancel(); retryUpload = nil; retryDelay = 5
         uploadEpoch = UUID(); uploadTask?.cancel(); uploadTask = nil; uploadWaiting = false
-        if !keepForce { forceUploadPending = false }
+        forceUploadPending = false
+        endBackgroundUpload()
     }
     func isReserved(_ id: String) -> Bool { reservations.contains { $0.id == id || $0.id == "reservation:" + id } }
 
@@ -683,6 +763,10 @@ final class AccountService: ObservableObject {
     }
 
     private func appJSON(_ candidate: AccountCredentials, path: String, params: [String:String] = [:], body plainBody: Data? = nil, gzip: Bool = false) async throws -> ([String:Any], HTTPURLResponse) {
+        #if PROGRESS_SYNC_TESTS
+        let json = try await testRequest(path, plainBody)
+        let response = HTTPURLResponse(url: Self.website, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        #else
         let body = gzip ? try plainBody.map(HGCrypto.gzip) : plainBody
         let ticket = generation
         try Task.checkCancellation()
@@ -713,6 +797,7 @@ final class AccountService: ObservableObject {
         guard let response = response as? HTTPURLResponse else { throw HGError.message("账号请求未完成") }
         guard response.statusCode == 200 else { throw HGError.message("账号服务暂时不可用（HTTP \(response.statusCode)）") }
         let json = try ProtocolJSON.object(bytes)
+        #endif
         guard json["code"] != nil else { throw HGError.message("账号服务数据格式发生变化") }
         let code = ProtocolJSON.integer(json["code"])
         guard code == 0 else { throw AccountFailure(expired: code == 1003, code: code) }
@@ -788,11 +873,18 @@ final class AccountService: ObservableObject {
         return try await fillMissing(liked, candidate: candidate, ticket: ticket)
     }
 
-    /// Watch records add works the progress list leaves out; a failure there keeps the progress list.
-    private func fetchRecords(_ candidate: AccountCredentials) async -> [LibraryEntry] {
-        guard let (raw,_) = try? await appJSON(candidate, path: "/reading/bookapi/read_history/list/v1/", params: ["book_type":"2","limit":"0","offset":"0",
-            "last_min_read_timestamp_ms":"0","full_field":"true","is_first_load":"true","query_soft_deleted":"false"]) else { return [] }
-        return (try? AccountRules.readHistory(raw)) ?? []
+    private enum HistoryFeed: CaseIterable, Sendable { case progress, records }
+
+    /// Either feed may be temporarily unavailable. Authentication and cancellation still apply to both.
+    private func fetchHistoryFeed(_ feed: HistoryFeed, candidate: AccountCredentials) async throws -> [LibraryEntry]? {
+        do {
+            if feed == .progress { return try await fetchProgressList(candidate) }
+            let (raw,_) = try await appJSON(candidate, path: "/reading/bookapi/read_history/list/v1/", params: ["book_type":"2","limit":"0","offset":"0",
+                "last_min_read_timestamp_ms":"0","full_field":"true","is_first_load":"true","query_soft_deleted":"false"])
+            return try AccountRules.readHistory(raw)
+        } catch let failure as AccountFailure where failure.expired { throw failure }
+        catch is CancellationError { throw CancellationError() }
+        catch { try Task.checkCancellation(); return nil }
     }
 
     private func fetchProgressList(_ candidate: AccountCredentials) async throws -> [LibraryEntry] {
@@ -800,16 +892,49 @@ final class AccountService: ObservableObject {
         return try AccountRules.progressList(raw)
     }
 
-    private func fetchHistory(_ candidate: AccountCredentials) async throws -> [LibraryEntry] {
-        let ticket = generation
-        async let records = fetchRecords(candidate)
-        let progress = try await fetchProgressList(candidate)
-        guard ticket == generation else { throw CancellationError() }
-        let result = AccountRules.mergingHistory(progress + (await records))
-        let enriched = try await fillMissing(result.map(\.drama), candidate: candidate, ticket: ticket)
-        return zip(result, enriched).map { item, drama in
-            LibraryEntry(drama: drama, episodeID: item.episodeID, episodeIndex: item.episodeIndex, position: item.position,
-                         updatedAt: item.updatedAt, completed: item.completed)
+    private func fetchHistory(_ candidate: AccountCredentials, ticket: UUID) async throws -> [LibraryEntry] {
+        try await withThrowingTaskGroup(of: (HistoryFeed, [LibraryEntry]?).self) { group in
+            for feed in HistoryFeed.allCases {
+                group.addTask { (feed, try await self.fetchHistoryFeed(feed, candidate: candidate)) }
+            }
+            var feeds = [HistoryFeed: [LibraryEntry]]()
+            for try await (feed, rows) in group {
+                guard ticket == generation, authenticated, !Task.isCancelled else { throw CancellationError() }
+                guard let rows else { continue }
+                feeds[feed] = rows
+                if feeds.count == 1 {
+                    let early = AccountRules.refreshedHistory(rows, cached: history, complete: false)
+                    if early != history { history = early }
+                }
+            }
+            guard !feeds.isEmpty else { throw HGError.message("刷新失败，请检查网络后重试。") }
+            return AccountRules.refreshedHistory((feeds[.progress] ?? []) + (feeds[.records] ?? []),
+                                                 cached: history, complete: feeds.count == HistoryFeed.allCases.count)
+        }
+    }
+
+    /// Late poster requests may only fill missing metadata, never replace a newer position.
+    private func enrichHistory(_ candidate: AccountCredentials, ticket: UUID) {
+        let missing = history.map(\.drama).filter(AccountRules.needsMetadata)
+        guard !missing.isEmpty, historyMetadata == nil else { return }
+        historyMetadata = Task { [weak self] in
+            guard let self, !Task.isCancelled, ticket == self.generation else { return }
+            defer { if !Task.isCancelled && ticket == self.generation { self.historyMetadata = nil } }
+            do {
+                let enriched = try await self.fillMissing(missing, candidate: candidate, ticket: ticket)
+                guard !Task.isCancelled, ticket == self.generation else { return }
+                let byID = Dictionary(uniqueKeysWithValues: enriched.map { ($0.id, $0) })
+                let updated = self.history.map { item in
+                    guard let fallback = byID[item.id] else { return item }
+                    return LibraryEntry(drama: AccountRules.mergingMetadata(fallback, update: item.drama),
+                                        episodeID: item.episodeID, episodeIndex: item.episodeIndex,
+                                        position: item.position, updatedAt: item.updatedAt, completed: item.completed)
+                }
+                if self.history != updated { self.history = updated; try? self.persist() }
+            } catch {
+                guard !Task.isCancelled, ticket == self.generation else { return }
+                _ = self.handleExpired(error)
+            }
         }
     }
 
@@ -932,8 +1057,10 @@ final class AccountService: ObservableObject {
         return result
     }
     private func persist() throws {
+        #if !PROGRESS_SYNC_TESTS
         guard let credentials else { return }
-        try AccountVault.save(AccountSnapshot(credentials: credentials, profileID: profileID, nickname: nickname, avatarURL: avatarURL, favorites: favorites, history: history, reservations: reservations, pendingProgress:Array(pendingProgress.values), likes: likes))
+        try AccountVault.save(AccountSnapshot(credentials: credentials, profileID: profileID, nickname: nickname, avatarURL: avatarURL, favorites: favorites, history: history, reservations: reservations, pendingProgress:Array(pendingProgress.values), likes: likes, lastProgressUpload: lastProgressUpload))
+        #endif
     }
     private func handleExpired(_ error: Error) -> Bool {
         guard let failure = error as? AccountFailure, failure.expired else { return false }
