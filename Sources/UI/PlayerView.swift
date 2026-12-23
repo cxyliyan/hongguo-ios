@@ -15,6 +15,10 @@ struct PlayerScreen: View {
     @ObservedObject private var sleepTimer: SleepTimerController
     @StateObject private var surface = PlayerSurface()
     @State private var episodesVisible = false
+    @State private var seasons: [RelatedWork] = []
+    @State private var seriesFailed = false
+    @State private var seriesAttempt = 0
+    @State private var pendingSeason: (detail: DramaDetail, index: Int)?
     @State private var speedsVisible = false
     @State private var danmakuVisible = false
     @State private var commentsVisible = false
@@ -99,7 +103,8 @@ struct PlayerScreen: View {
         .preferredColorScheme(.dark)
             .statusBarHidden(landscape || portraitImmersive)
             .persistentSystemOverlays(landscape && chromeHidden ? .hidden : .automatic)
-            .sheet(isPresented: $episodesVisible) { episodeSheet }
+            .sheet(isPresented: $episodesVisible, onDismiss: playPendingSeason) { episodeSheet }
+            .task(id: seriesAttempt, priority: .utility) { await loadSeasons() }
             .sheet(isPresented: $speedsVisible) { speedSheet }
             .sheet(isPresented: $danmakuVisible) { danmakuSheet }
             .sheet(isPresented: $moreVisible) { moreSheet }
@@ -806,7 +811,7 @@ struct PlayerScreen: View {
                         Image(systemName: "list.bullet")
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(Color(hex: 0xF08058))
-                        Text("选集 · 共 \(session.detail.episodes.count) 集")
+                        episodeButtonTitle
                             .font(.footnote.weight(.medium))
                             .foregroundStyle(.white)
                             .lineLimit(1)
@@ -888,47 +893,56 @@ struct PlayerScreen: View {
         }
     }
 
+    @ViewBuilder private var episodeButtonTitle: some View {
+        let count = session.detail.episodes.count
+        if seasons.isEmpty {
+            Text("选集 · 共 \(count) 集")
+        } else {
+            ViewThatFits(in: .horizontal) {
+                Text("选集 · 全系列 \(seasons.count) 季 · 本季 \(count) 集").fixedSize()
+                Text("选集 · \(seasons.count) 季 · 本季 \(count) 集").fixedSize()
+                Text("选集 · \(seasons.count) 季")
+            }
+        }
+    }
+
+    private func loadSeasons() async {
+        seriesFailed = false
+        let drama = session.detail.drama
+        do {
+            let works = try await DramaAPI.shared.related(id: drama.id)
+            guard !Task.isCancelled else { return }
+            seasons = RelatedWorks.seasons(for: drama, among: works)
+        } catch {
+            if !Task.isCancelled { seriesFailed = true }
+        }
+    }
+
     private var episodeSheet: some View {
-        NavigationStack {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 49), spacing: 10)], spacing: 12) {
-                        ForEach(Array(session.detail.episodes.enumerated()), id: \.element.id) { index, episode in
-                            Button {
-                                episodesVisible = false
-                                if index != session.index {
-                                    session.go(to: index)
-                                } else if session.error != nil {
-                                    session.retry()
-                                }
-                            } label: {
-                                Text("\(episode.index)")
-                                    .font(.subheadline.weight(.semibold))
-                                    .frame(maxWidth: .infinity)
-                                    .frame(height: 48)
-                                    .background(index == session.index ? Color(hex: 0xC94426) : Color.white.opacity(0.08),
-                                                in: RoundedRectangle(cornerRadius: 11))
-                            }
-                            .buttonStyle(.plain)
-                            .id(episode.id)
-                        }
-                    }
-                    .padding(20)
-                }
-                .task {
-                    // Let the sheet lay out the adaptive columns before resolving a distant episode.
-                    await Task.yield()
-                    guard !Task.isCancelled else { return }
-                    proxy.scrollTo(session.episode.id, anchor: .center)
-                }
+        PlayerEpisodePicker(current: session.detail, playingIndex: session.index, seasons: seasons,
+                            seriesFailed: seriesFailed, retrySeries: { seriesAttempt += 1 }) { detail, index in
+            guard episodesVisible, detail.episodes.indices.contains(index) else { return }
+            if detail.drama.id != session.detail.drama.id {
+                pendingSeason = (detail, index)
+            } else if index != session.index {
+                session.go(to: index)
+            } else if session.error != nil {
+                session.retry()
             }
-            .background(Color(hex: 0x171719))
-            .navigationTitle("全部 \(session.detail.episodes.count) 集")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("完成") { episodesVisible = false } }
-            }
-        }.presentationDetents([.medium, .large]).presentationDragIndicator(.visible).preferredColorScheme(.dark)
+            episodesVisible = false
+        }
+        .presentationDetents([seasons.isEmpty ? .medium : .fraction(0.64), .large])
+        .presentationDragIndicator(.visible)
+        .preferredColorScheme(.dark)
+    }
+
+    private func playPendingSeason() {
+        guard let pending = pendingSeason else { return }
+        pendingSeason = nil
+        guard model.playback?.id == requestID else { return }
+        // Let the sheet dismiss before replacing the full-screen player and its preload queue.
+        session.stop()
+        model.play(pending.detail, index: pending.index, recordsLocalHistory: true)
     }
 
     private var commentsPanel: some View {

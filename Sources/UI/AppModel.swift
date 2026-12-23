@@ -286,7 +286,11 @@ final class AppModel: ObservableObject {
                 }
                 self.play(detail, resume: latest, recordsLocalHistory: true)
             } catch is CancellationError { }
-            catch { self?.openingDramaID = nil; self?.openError = friendlyError(error) }
+            catch {
+                guard !Task.isCancelled else { return }
+                self?.openingDramaID = nil
+                self?.openError = friendlyError(error)
+            }
         }
     }
 }

@@ -459,6 +459,7 @@ import JavaScriptCore
         let cnWorks = try RelatedWorks.parse(ProtocolJSON.object(Data(cnPlan.utf8)), currentID: "99")
         precondition(cnWorks.map(\.seasonNumber) == [1, 3, 4, 0] && RelatedWorks.nextSeason(cnWorks)?.id == "12")
         print("PASS: related works parsing and next season.")
+        checkEpisodePicker()
 
         // Playback speeds (up to 3x) and manual quality selection with nearest fallback.
         precondition(PlaybackSpeed.options == [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3])

@@ -161,6 +161,26 @@ enum RelatedWorks {
         return tens * 10 + ones
     }
 
+    /// The plan omits the playing work. Only numbered seasons belong in the player, never same-IP spin-offs.
+    static func seasons(for current: Drama, among works: [RelatedWork]) -> [RelatedWork] {
+        let named = parseSeasonNumber(current.title)
+        var byNumber = [Int: RelatedWork]()
+        for work in works where work.id != current.id && work.seasonNumber > 0 && work.seasonNumber != named {
+            if let existing = byNumber[work.seasonNumber], !existing.upcoming || work.upcoming { continue }
+            byNumber[work.seasonNumber] = work
+        }
+        guard !byNumber.isEmpty else { return [] }
+
+        // A title without a season suffix is common for season one. Don't fill ambiguous gaps.
+        var number = named
+        if number == 0, let highest = byNumber.keys.max(), highest <= byNumber.count + 1 {
+            number = (1...(byNumber.count + 1)).first { byNumber[$0] == nil } ?? 0
+        }
+        byNumber[number] = RelatedWork(drama: current, season: number == 0 ? "本季" : "第\(number)季",
+                                      upcoming: false, seasonNumber: number)
+        return byNumber.values.sorted { $0.seasonNumber < $1.seasonNumber }
+    }
+
     /// The season after the current work. The plan lists every season except the current one, so the current season is
     /// the single gap in the numbering. No gap means the current work is the newest; several gaps return nil instead of guessing.
     static func nextSeason(_ works: [RelatedWork]) -> RelatedWork? {
